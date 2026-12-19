@@ -57,9 +57,12 @@ When both interfaces are known, the report also includes:
 
 Artifact identity and interface identity are always reported separately: the
 artifact status is the hash comparison, while `interface_match` is the interface
-comparison. `source_verification` is always `not_performed`; an interface match
-is not source verification. Exit codes: `0` when the interfaces match, `7` when
-they differ, `8` when unknown.
+comparison. The report also includes `executable_hash_check`, which recomputes
+the SHA-256 of the fetched deployed code and compares it with the executable
+hash recorded in the contract instance (`verified`, `mismatch`, `unavailable`,
+`not_applicable`, or `error`). `source_verification` is always `not_performed`;
+an interface match is not source verification. Exit codes: `0` when the
+interfaces match, `7` when they differ, `8` when unknown.
 
 The comparison is transport-independent: `verify_interface_with_source` accepts
 a `DeployedCodeSource`, which tests use to inject match, mismatch, and missing
@@ -70,6 +73,27 @@ code only through deterministic RPC fixtures.
 stellar-contract-platform verify interface contract.wasm \
   --contract C... --rpc-fixture rpc.json --network testnet --json
 ```
+
+## Batch verification
+
+`verify batch <MANIFEST>` verifies several artifacts in one run. The manifest is
+documented in [cli.md](cli.md#batch-verification). Text and JSON output are
+unchanged; `--format junit` emits a JUnit XML document for CI dashboards. The
+JUnit mapping is:
+
+| Verification status | JUnit element |
+| ------------------- | ------------- |
+| `MATCH` | passing `<testcase>` |
+| `MISMATCH` | `<failure>` |
+| `ERROR` | `<error>` |
+| `INSUFFICIENT_DATA` | `<skipped>` |
+
+`tests` equals the batch total, `failures` equals `mismatched`, `errors` equals
+`errors`, and `skipped` equals `insufficient_data`. Each test case uses the
+contract id as `name` and the network as `classname`. XML text and attributes
+are escaped, and long messages are bounded in the `message` attribute while the
+element body keeps the full detail. `--format junit` is rejected for every
+command other than `verify batch`.
 
 ## Build metadata
 

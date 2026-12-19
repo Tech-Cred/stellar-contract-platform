@@ -102,8 +102,9 @@ comparison is `unavailable` unless both artifacts record dependency metadata.
 
 ## Minimal SBOM
 
-`repro <WASM> --sbom` emits a minimal, honest SBOM document. It is **not** SPDX
-or CycloneDX; the format identifier is `observatory-sbom/1`.
+`repro <WASM> --sbom` emits a minimal, honest SBOM document with format
+identifier `observatory-sbom/1` by default. It is **not** SPDX; the optional
+CycloneDX form is described below.
 
 - `component.name` — the `name` metadata key, or `null`.
 - `component.version` — the `version` metadata key, or `null`.
@@ -115,6 +116,21 @@ The `name` and `version` keys are convenience fields, not an upstream Stellar
 standard; their absence is reported as `null` and listed in `unavailable`, never
 filled in. The SBOM never invents dependency data: entries come only from
 `dep:` keys, and `dependencies` is `null` when the artifact carries none.
+
+## CycloneDX SBOM output
+
+`repro <WASM> --sbom --sbom-format cyclonedx` emits the same dependency data as
+a CycloneDX 1.5 JSON document (report kind `repro.sbom.cyclonedx`). The default
+format remains `observatory`, so existing `--sbom` output is unchanged.
+
+- `bomFormat` is `CycloneDX`, `specVersion` is `1.5`, and `version` is `1`.
+- `metadata.tools` identifies the generator; `metadata.component` describes the
+  artifact with its SHA-256 hash (`alg: SHA-256`).
+- One `library` component is emitted per `dep:<name>` entry, in the same sorted
+  order as the observatory SBOM dependency list, with a `pkg:cargo/<name>@<version>`
+  purl when a version is recorded.
+- No wall-clock timestamp is emitted, so repeated runs over the same inputs
+  produce identical output.
 
 ## Concepts kept separate
 

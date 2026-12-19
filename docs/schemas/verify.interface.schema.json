@@ -20,6 +20,7 @@
         "deployed_interface_sha256",
         "diff",
         "compatibility",
+        "executable_hash_check",
         "source_verification",
         "detail"
       ],
@@ -30,6 +31,19 @@
         "deployed_interface_sha256": { "type": ["string", "null"] },
         "diff": { "type": ["object", "null"] },
         "compatibility": { "type": ["object", "null"] },
+        "executable_hash_check": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "expected_hash", "actual_hash", "detail"],
+          "properties": {
+            "status": {
+              "enum": ["verified", "mismatch", "unavailable", "not_applicable", "error"]
+            },
+            "expected_hash": { "type": ["string", "null"] },
+            "actual_hash": { "type": ["string", "null"] },
+            "detail": { "type": "string" }
+          }
+        },
         "source_verification": { "type": "string" },
         "detail": { "type": "string" }
       }

@@ -161,6 +161,9 @@ enum Command {
         /// Emit a minimal SBOM instead of the reproducibility report.
         #[arg(long, conflicts_with_all = ["reference", "dependencies"])]
         sbom: bool,
+        /// SBOM output format (requires `--sbom`): `observatory` (default) or `cyclonedx`.
+        #[arg(long = "sbom-format", value_enum, value_name = "FORMAT")]
+        sbom_format: Option<SbomFormatArg>,
     },
     /// Run the REST API server or print its OpenAPI document.
     #[command(subcommand)]
@@ -356,6 +359,8 @@ enum FormatArg {
     Json,
     /// SARIF 2.1.0 for audit findings (requires `inspect --security`).
     Sarif,
+    /// JUnit XML for batch verification results (requires `verify batch`).
+    Junit,
 }
 
 impl From<FormatArg> for OutputFormat {
@@ -364,8 +369,18 @@ impl From<FormatArg> for OutputFormat {
             FormatArg::Text => OutputFormat::Human,
             FormatArg::Json => OutputFormat::Json,
             FormatArg::Sarif => OutputFormat::Sarif,
+            // JUnit is handled separately by the CLI before `run`.
+            FormatArg::Junit => OutputFormat::Human,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum SbomFormatArg {
+    /// Minimal `observatory-sbom/1` document.
+    Observatory,
+    /// CycloneDX 1.5 JSON document.
+    Cyclonedx,
 }
 
 fn command_name(command: &Command) -> &'static str {
@@ -443,6 +458,10 @@ const SCHEMAS: &[(&str, &str)] = &[
     (
         "repro.sbom",
         include_str!("../../../docs/schemas/repro.sbom.schema.json"),
+    ),
+    (
+        "repro.sbom.cyclonedx",
+        include_str!("../../../docs/schemas/repro.sbom.cyclonedx.schema.json"),
     ),
     (
         "security",
@@ -528,12 +547,15 @@ fn init_tracing() {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let junit = !cli.json && matches!(cli.format, FormatArg::Junit);
     let format = if cli.json {
         OutputFormat::Json
+    } else if junit {
+        OutputFormat::Human
     } else {
         cli.format.into()
     };
-    match run(&cli, format) {
+    match run(&cli, format, junit) {
         Ok(code) => ExitCode::from(code.code()),
         Err(error) => {
             emit_error(format, &error);
@@ -542,7 +564,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
+fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> {
     if cli.compact && format != OutputFormat::Json {
         return Err(ObservatoryError::invalid(
             "--compact requires JSON output (`--json` or `--format json`)",
@@ -553,6 +575,11 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
     {
         return Err(ObservatoryError::invalid(
             "SARIF output is only available for `inspect --security`",
+        ));
+    }
+    if junit && !matches!(&cli.command, Command::Verify(VerifyCommand::Batch { .. })) {
+        return Err(ObservatoryError::invalid(
+            "JUnit output is only available for `verify batch`",
         ));
     }
     if cli.verbose > 0 && !cli.quiet {
@@ -623,7 +650,9 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
             if let Some(section) = section {
                 payload["section"] = section;
             }
-            emit(format, cli.compact, "inspect", &payload, || print_inspect(&payload))?;
+            emit(format, cli.compact, "inspect", &payload, || {
+                print_inspect(&payload)
+            })?;
             Ok(ObservatoryExit::Success)
         }
         Command::Spec {
@@ -659,11 +688,15 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
                 if empty {
                     return Err(ObservatoryError::invalid(format!("no type named `{name}`")));
                 }
-                emit(format, cli.compact, "spec.type", &payload, || print_type(&spec, name))?;
+                emit(format, cli.compact, "spec.type", &payload, || {
+                    print_type(&spec, name)
+                })?;
                 return Ok(ObservatoryExit::Success);
             }
             let payload = serde_json::json!({ "spec": &spec, "summary": &summary });
-            emit(format, cli.compact, "spec", &payload, || print_spec(&spec, &summary))?;
+            emit(format, cli.compact, "spec", &payload, || {
+                print_spec(&spec, &summary)
+            })?;
             Ok(ObservatoryExit::Success)
         }
         Command::Events {
@@ -691,11 +724,15 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
                     ));
                 }
             };
+            let topic = topic
+                .as_deref()
+                .map(observatory_events::TopicFilter::parse)
+                .transpose()?;
             let filtered = observatory_events::filter(
                 &events,
                 &observatory_events::EventFilter {
                     contract: contract.clone(),
-                    topic: topic.clone(),
+                    topic,
                     event_type: event_type.clone(),
                     limit: *limit,
                 },
@@ -705,7 +742,9 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
                 "returned": filtered.len(),
                 "events": filtered,
             });
-            emit(format, cli.compact, "events", &payload, || print_events(&payload))?;
+            emit(format, cli.compact, "events", &payload, || {
+                print_events(&payload)
+            })?;
             Ok(ObservatoryExit::Success)
         }
         Command::Diff { old, new, markdown } => {
@@ -742,7 +781,9 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
             let old_interface = load_interface(old)?;
             let new_interface = load_interface(new)?;
             let assessment = assess(&old_interface, &new_interface, policy);
-            emit(format, cli.compact, "compat", &assessment, || print_compat(&assessment))?;
+            emit(format, cli.compact, "compat", &assessment, || {
+                print_compat(&assessment)
+            })?;
             Ok(match assessment.status {
                 CompatibilityStatus::Incompatible => ObservatoryExit::Incompatible,
                 _ => ObservatoryExit::Success,
@@ -784,8 +825,10 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
             if let Some(url) = endpoint {
                 let _ = Endpoint::parse(url)?;
             }
-            let info = observatory_deployment::inspect(&client, contract)?;
-            emit(format, cli.compact, "deployment", &info, || print_deployment(&info))?;
+            let info = observatory_deployment::inspect_with_executable_check(&client, contract)?;
+            emit(format, cli.compact, "deployment", &info, || {
+                print_deployment(&info)
+            })?;
             Ok(ObservatoryExit::Success)
         }
         Command::Deployment(DeploymentCommand::Compare {
@@ -811,9 +854,13 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
                 right_fixture.as_deref(),
             )?;
             let comparison = observatory_deployment::compare_networks(left, right);
-            emit(format, cli.compact, "deployment.compare", &comparison, || {
-                print_network_comparison(&comparison)
-            })?;
+            emit(
+                format,
+                cli.compact,
+                "deployment.compare",
+                &comparison,
+                || print_network_comparison(&comparison),
+            )?;
             Ok(ObservatoryExit::Success)
         }
         Command::Verify(VerifyCommand::Artifact {
@@ -828,7 +875,9 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
             let network = resolve_network(&project, network);
             let result =
                 observatory_verify::verify_local_vs_deployed(&bytes, &client, contract, &network)?;
-            emit(format, cli.compact, "verify", &result, || print_verification(&result))?;
+            emit(format, cli.compact, "verify", &result, || {
+                print_verification(&result)
+            })?;
             Ok(verification_exit(result.status, &failures))
         }
         Command::Verify(VerifyCommand::Interface {
@@ -904,7 +953,13 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
                 )?);
             }
             let batch = observatory_verify::BatchVerification::from_results(results);
-            emit(format, cli.compact, "verify.batch", &batch, || print_batch(&batch))?;
+            if junit {
+                print!("{}", observatory_verify::render_junit_xml(&batch));
+            } else {
+                emit(format, cli.compact, "verify.batch", &batch, || {
+                    print_batch(&batch)
+                })?;
+            }
             Ok(verification_exit(batch.status(), &failures))
         }
         Command::Repro {
@@ -912,17 +967,39 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
             reference,
             dependencies,
             sbom,
+            sbom_format,
         } => {
+            if sbom_format.is_some() && !*sbom {
+                return Err(ObservatoryError::invalid(
+                    "`--sbom-format` requires `--sbom`",
+                ));
+            }
             let bytes = observatory_wasm::load_file(wasm)?;
             let reference_bytes = reference
                 .as_ref()
                 .map(|path| observatory_wasm::load_file(path))
                 .transpose()?;
             if *sbom {
-                let document = observatory_verify::sbom(&bytes)?;
-                emit(format, cli.compact, "repro.sbom", &document, || {
-                    print_sbom(&document);
-                })?;
+                match sbom_format.unwrap_or(SbomFormatArg::Observatory) {
+                    SbomFormatArg::Observatory => {
+                        let document = observatory_verify::sbom(&bytes)?;
+                        emit(format, cli.compact, "repro.sbom", &document, || {
+                            print_sbom(&document);
+                        })?;
+                    }
+                    SbomFormatArg::Cyclonedx => {
+                        let document = observatory_verify::cyclonedx_sbom(&bytes)?;
+                        emit(
+                            format,
+                            cli.compact,
+                            "repro.sbom.cyclonedx",
+                            &document,
+                            || {
+                                print_cyclonedx_sbom(&document);
+                            },
+                        )?;
+                    }
+                }
             } else if *dependencies {
                 let report =
                     observatory_verify::dependency_report(&bytes, reference_bytes.as_deref())?;
@@ -1020,7 +1097,7 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
         }
         Command::Config(ConfigCommand::Show) => {
             let resolved = project.resolved(cli.profile.as_deref(), config_path.as_deref())?;
-            emit(format, "config.show", &resolved, || {
+            emit(format, cli.compact, "config.show", &resolved, || {
                 print_config(&resolved);
             })?;
             Ok(ObservatoryExit::Success)
@@ -1592,6 +1669,27 @@ fn print_deployment(info: &observatory_deployment::DeploymentInfo) {
             println!("  value {kind}: {count}");
         }
     }
+    if let Some(check) = &info.executable_hash_check {
+        print_executable_hash_check(check);
+    }
+}
+
+fn print_executable_hash_check(check: &observatory_deployment::ExecutableHashCheck) {
+    let status = match check.status {
+        observatory_deployment::ExecutableHashStatus::Verified => "verified",
+        observatory_deployment::ExecutableHashStatus::Mismatch => "mismatch",
+        observatory_deployment::ExecutableHashStatus::Unavailable => "unavailable",
+        observatory_deployment::ExecutableHashStatus::NotApplicable => "not_applicable",
+        observatory_deployment::ExecutableHashStatus::Error => "error",
+    };
+    println!("executable_hash_check: {status}");
+    if let Some(expected) = &check.expected_hash {
+        println!("  expected: {expected}");
+    }
+    if let Some(actual) = &check.actual_hash {
+        println!("  actual: {actual}");
+    }
+    println!("  detail: {}", check.detail);
 }
 
 fn print_network_comparison(comparison: &observatory_deployment::NetworkComparison) {
@@ -1629,6 +1727,7 @@ fn print_interface_verification(result: &observatory_verify::InterfaceVerificati
         println!("deployed_interface_sha256: {deployed}");
     }
     println!("artifact: {:?}", result.artifact.status);
+    print_executable_hash_check(&result.executable_hash_check);
     println!("source_verification: {}", result.source_verification);
     if let Some(diff) = &result.diff {
         print_diff(diff);
@@ -1663,6 +1762,33 @@ fn print_sbom(sbom: &observatory_verify::Sbom) {
     }
     if !sbom.unavailable.is_empty() {
         println!("unavailable: {}", sbom.unavailable.join(", "));
+    }
+}
+
+fn print_cyclonedx_sbom(document: &observatory_verify::CycloneDxSbom) {
+    println!("bomFormat: {}", document.bom_format);
+    println!("specVersion: {}", document.spec_version);
+    println!(
+        "component: {}@{}",
+        document.metadata.component.name,
+        document
+            .metadata
+            .component
+            .version
+            .as_deref()
+            .unwrap_or("<unknown>")
+    );
+    for hash in &document.metadata.component.hashes {
+        println!("  {}: {}", hash.alg, hash.content);
+    }
+    println!("components: {}", document.components.len());
+    for component in &document.components {
+        println!(
+            "  {} {} {}",
+            component.component_type,
+            component.name,
+            component.version.as_deref().unwrap_or("<unknown>")
+        );
     }
 }
 

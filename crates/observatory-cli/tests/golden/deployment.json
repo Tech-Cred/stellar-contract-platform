@@ -1,6 +1,12 @@
 {
   "data": {
     "contract_id": "CAEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQTD2L",
+    "executable_hash_check": {
+      "actual_hash": null,
+      "detail": "RPC failure fetching deployed WASM code: rpc error: getLedgerEntries failed: method not mocked: getLedgerEntries (code -32601)",
+      "expected_hash": "0707070707070707070707070707070707070707070707070707070707070707",
+      "status": "error"
+    },
     "found": true,
     "last_modified_ledger_seq": 123,
     "live_until_ledger_seq": 456,

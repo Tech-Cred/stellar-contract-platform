@@ -342,6 +342,56 @@ fn events_filters_fixture() {
 }
 
 #[test]
+fn events_accepts_structured_topic_filters() {
+    use stellar_xdr::{Limits, ScSymbol, StringM, WriteXdr};
+    let symbol = |text: &str| {
+        stellar_xdr::ScVal::Symbol(ScSymbol(StringM::try_from(text).unwrap()))
+            .to_xdr_base64(Limits::none())
+            .unwrap()
+    };
+    let fixture = format!(
+        r#"{{"events":[{{"contractId":"CAAA","type":"contract","topics":["{}","{}"],"data":null}},{{"contractId":"CBBB","type":"contract","topics":["{}"],"data":null}}]}}"#,
+        symbol("transfer"),
+        symbol("from"),
+        symbol("mint")
+    );
+    let file = write_temp(fixture.as_bytes(), ".json");
+    let path = file.path().to_str().unwrap();
+
+    binary()
+        .args(["events", path, "--topic", "name=transfer", "--json"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"returned\": 1"))
+        .stdout(predicate::str::contains("CAAA"));
+
+    binary()
+        .args(["events", path, "--topic", "index1=from", "--json"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"returned\": 1"))
+        .stdout(predicate::str::contains("CAAA"));
+
+    binary()
+        .args(["events", path, "--topic", "index0=mint", "--json"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("CBBB"));
+
+    binary()
+        .args(["events", path, "--topic", "index1=transfer", "--json"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"returned\": 0"));
+
+    binary()
+        .args(["events", path, "--topic", "foo=bar"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("malformed topic filter"));
+}
+
+#[test]
 fn completions_emit_non_empty_scripts() {
     for shell in ["bash", "zsh", "fish", "powershell"] {
         binary()
@@ -996,6 +1046,62 @@ fn repro_sbom_is_valid_json_and_marks_absent_data() {
 }
 
 #[test]
+fn repro_sbom_cyclonedx_is_deterministic_and_maps_dependencies() {
+    let wasm = metadata_module();
+    let file = write_temp(&wasm, ".wasm");
+    let path = file.path().to_str().unwrap();
+    let run = || {
+        binary()
+            .args([
+                "repro",
+                path,
+                "--sbom",
+                "--sbom-format",
+                "cyclonedx",
+                "--json",
+            ])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone()
+    };
+    let first = run();
+    let second = run();
+    assert_eq!(first, second);
+
+    let document: serde_json::Value = serde_json::from_slice(&first).unwrap();
+    assert_eq!(document["kind"], "repro.sbom.cyclonedx");
+    assert_eq!(document["data"]["bomFormat"], "CycloneDX");
+    assert_eq!(document["data"]["specVersion"], "1.5");
+    assert_eq!(
+        document["data"]["metadata"]["component"]["type"],
+        "application"
+    );
+    assert_eq!(document["data"]["components"][0]["name"], "serde");
+    assert_eq!(
+        document["data"]["components"][0]["purl"],
+        "pkg:cargo/serde@1.0.200"
+    );
+
+    // The existing format remains the default.
+    binary()
+        .args(["repro", path, "--sbom", "--json"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"kind\": \"repro.sbom\""))
+        .stdout(predicate::str::contains(
+            "\"format\": \"observatory-sbom/1\"",
+        ));
+
+    binary()
+        .args(["repro", path, "--sbom-format", "cyclonedx"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("requires `--sbom`"));
+}
+
+#[test]
 fn diff_markdown_renders_severity_sections() {
     let old = write_temp(
         &module_with_spec(&[spec_function("a", &[], None), spec_function("b", &[], None)]),
@@ -1382,4 +1488,51 @@ fn verify_batch_reports_aggregate_status_from_a_manifest() {
         .stdout(predicate::str::contains("\"kind\": \"verify.batch\""))
         .stdout(predicate::str::contains("\"total\": 2"))
         .stdout(predicate::str::contains("\"mismatched\": 2"));
+}
+
+#[test]
+fn verify_batch_junit_outputs_xml_and_rejects_other_commands() {
+    let wasm = module_with_spec(&[spec_function("hello", &[], Some(ScSpecTypeDef::Bool))]);
+    let wasm_file = write_temp(&wasm, ".wasm");
+    let fixture = instance_fixture([7u8; 32]);
+    let fixture_file = write_temp(fixture.as_bytes(), ".json");
+    let contract_a = format!("{}", stellar_strkey::Contract([9u8; 32]));
+    let contract_b = format!("{}", stellar_strkey::Contract([10u8; 32]));
+    let wasm_path = wasm_file.path().to_str().unwrap();
+    let fixture_path = fixture_file.path().to_str().unwrap();
+    let manifest = serde_json::json!({
+        "entries": [
+            {"artifact": wasm_path, "contract": contract_a, "rpc_fixture": fixture_path},
+            {"artifact": wasm_path, "contract": contract_b, "rpc_fixture": fixture_path}
+        ]
+    });
+    let manifest_file = write_temp(manifest.to_string().as_bytes(), ".json");
+
+    let output = binary()
+        .args([
+            "verify",
+            "batch",
+            manifest_file.path().to_str().unwrap(),
+            "--format",
+            "junit",
+        ])
+        .assert()
+        .code(7)
+        .get_output()
+        .stdout
+        .clone();
+    let xml = String::from_utf8(output).unwrap();
+    assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
+    assert!(xml.contains("<testsuites tests=\"2\" failures=\"2\" errors=\"0\" skipped=\"0\">"));
+    assert!(xml.contains("<testsuite name=\"verify.batch\""));
+    assert!(xml.contains("<failure message="));
+    assert_eq!(xml.matches("<testcase ").count(), 2);
+
+    binary()
+        .args(["events", fixture_path, "--format", "junit"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "JUnit output is only available for `verify batch`",
+        ));
 }

@@ -180,7 +180,25 @@ rejects hashes that are not 32 bytes. Decoded code larger than 64 MiB
 structured invalid-input error.
 
 This enables interface comparison between a local artifact and the deployed
-code (tracked as a follow-up).
+code.
+
+## Executable hash verification
+
+`verify_executable_hash(client, contract_id)` closes the loop between the
+executable hash recorded in the contract instance and the deployed code:
+
+- Fetches the instance entry and decodes its executable hash.
+- Fetches the contract code entry for that hash and recomputes SHA-256 over the
+  WASM bytes using the same artifact hash used everywhere else.
+- Reports `verified` when the hashes match, `mismatch` with both the expected and
+  actual hashes when they differ, `unavailable` when the code entry is missing,
+  `not_applicable` when the contract is not WASM-backed, and `error` for RPC or
+  decode failures.
+
+`deployment inspect` runs this check and includes it as
+`executable_hash_check` (omitted when not run). `deployment compare` surfaces the
+same check per network side where code is fetched, and `verify interface`
+includes it in `verify.interface`.
 
 ## Ledger-entry cache
 
@@ -216,8 +234,9 @@ entries.
 ## Reported fields
 
 `contract_id`, `wasm_hash`, `last_modified_ledger_seq`,
-`live_until_ledger_seq`, `found`, and the bounded `storage` summary described
-above (`null` when the instance has no storage map).
+`live_until_ledger_seq`, `found`, the bounded `storage` summary described above
+(`null` when the instance has no storage map), and (for `deployment inspect`)
+`executable_hash_check`.
 
 ## Instance storage
 

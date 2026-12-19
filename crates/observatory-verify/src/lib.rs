@@ -365,6 +365,147 @@ pub fn sbom(wasm: &[u8]) -> Result<Sbom> {
     })
 }
 
+/// CycloneDX specification version emitted by [`cyclonedx_sbom`].
+pub const CYCLONEDX_SPEC_VERSION: &str = "1.5";
+
+/// A CycloneDX 1.5 JSON document rendered from the minimal SBOM data.
+///
+/// Every field is derived deterministically from the artifact bytes and its
+/// embedded metadata. No wall-clock timestamp is emitted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CycloneDxSbom {
+    /// Always `CycloneDX`.
+    #[serde(rename = "bomFormat")]
+    pub bom_format: String,
+    /// Always `1.5`; see [`CYCLONEDX_SPEC_VERSION`].
+    #[serde(rename = "specVersion")]
+    pub spec_version: String,
+    /// Document version; always `1`.
+    pub version: u32,
+    /// Artifact metadata.
+    pub metadata: CycloneDxMetadata,
+    /// One component per recorded dependency, sorted by name.
+    pub components: Vec<CycloneDxComponent>,
+}
+
+/// CycloneDX metadata section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CycloneDxMetadata {
+    /// Tool that generated the document.
+    pub tools: Vec<CycloneDxTool>,
+    /// The artifact described by the document.
+    pub component: CycloneDxComponent,
+}
+
+/// A CycloneDX tool entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CycloneDxTool {
+    /// Tool vendor.
+    pub vendor: String,
+    /// Tool name.
+    pub name: String,
+    /// Tool version.
+    pub version: String,
+}
+
+/// A CycloneDX component entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CycloneDxComponent {
+    /// Component type (`application` or `library`).
+    #[serde(rename = "type")]
+    pub component_type: String,
+    /// Component name.
+    pub name: String,
+    /// Component version, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Package URL, when derivable from the name and version.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purl: Option<String>,
+    /// Available hashes for the component.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hashes: Vec<CycloneDxHash>,
+}
+
+/// A CycloneDX hash entry (`alg` uses the CycloneDX algorithm name).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CycloneDxHash {
+    /// CycloneDX hash algorithm name.
+    pub alg: String,
+    /// Lowercase hexadecimal digest.
+    pub content: String,
+}
+
+/// Build a CycloneDX 1.5 document from artifact bytes and embedded metadata.
+///
+/// The dependency set matches [`sbom`]; the artifact hash is mapped to
+/// `metadata.component.hashes` and each dependency becomes a `library`
+/// component with a `pkg:cargo/...` purl when its version is known.
+pub fn cyclonedx_sbom(wasm: &[u8]) -> Result<CycloneDxSbom> {
+    let sbom = sbom(wasm)?;
+    Ok(cyclonedx_from_sbom(&sbom))
+}
+
+/// Render a CycloneDX 1.5 document from an existing minimal [`Sbom`].
+#[must_use]
+pub fn cyclonedx_from_sbom(sbom: &Sbom) -> CycloneDxSbom {
+    let hashes = sbom
+        .component
+        .hashes
+        .iter()
+        .map(|hash| CycloneDxHash {
+            alg: match hash.algorithm.as_str() {
+                "sha256" => "SHA-256".to_string(),
+                other => other.to_string(),
+            },
+            content: hash.value.clone(),
+        })
+        .collect();
+    let metadata_component = CycloneDxComponent {
+        component_type: "application".to_string(),
+        name: sbom
+            .component
+            .name
+            .clone()
+            .unwrap_or_else(|| "contract".to_string()),
+        version: sbom.component.version.clone(),
+        purl: None,
+        hashes,
+    };
+    let components = sbom
+        .dependencies
+        .iter()
+        .flatten()
+        .map(|dependency| {
+            let purl = match &dependency.version {
+                Some(version) => Some(format!("pkg:cargo/{}@{version}", dependency.name)),
+                None => Some(format!("pkg:cargo/{}", dependency.name)),
+            };
+            CycloneDxComponent {
+                component_type: "library".to_string(),
+                name: dependency.name.clone(),
+                version: dependency.version.clone(),
+                purl,
+                hashes: Vec::new(),
+            }
+        })
+        .collect();
+    CycloneDxSbom {
+        bom_format: "CycloneDX".to_string(),
+        spec_version: CYCLONEDX_SPEC_VERSION.to_string(),
+        version: 1,
+        metadata: CycloneDxMetadata {
+            tools: vec![CycloneDxTool {
+                vendor: "Tech-Cred".to_string(),
+                name: observatory_core::TOOL_NAME.to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+            }],
+            component: metadata_component,
+        },
+        components,
+    }
+}
+
 /// Build a reproducibility report from embedded metadata.
 ///
 /// When `reference` is supplied, both artifacts' metadata is compared. The
@@ -680,6 +821,135 @@ impl BatchVerification {
     }
 }
 
+/// Maximum number of characters placed in a JUnit XML attribute.
+///
+/// Longer messages are truncated in attributes (and kept in full in the element
+/// body) so a runaway error cannot produce an unbounded XML attribute.
+const JUNIT_ATTRIBUTE_CHAR_LIMIT: usize = 256;
+
+/// Escape `input` for an XML attribute and bound the escaped length.
+///
+/// Entities are never split; when the escaped text exceeds `limit` characters,
+/// it is cut at an entity boundary and suffixed with `...`.
+fn bounded_xml_attr(input: &str, limit: usize) -> String {
+    let escaped = escape_xml(input);
+    if escaped.chars().count() <= limit {
+        return escaped;
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    let mut chars = escaped.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let mut piece = String::new();
+        piece.push(ch);
+        if ch == '&' {
+            for next in chars.by_ref() {
+                piece.push(next);
+                if next == ';' {
+                    break;
+                }
+            }
+        }
+        let piece_len = piece.chars().count();
+        if used + piece_len + 3 > limit {
+            break;
+        }
+        out.push_str(&piece);
+        used += piece_len;
+    }
+    out.push_str("...");
+    out
+}
+
+/// Escape text for use in XML element content or attribute values.
+///
+/// Escapes the five XML markup characters and replaces control characters that
+/// are not legal in XML 1.0.
+fn escape_xml(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\t' | '\n' | '\r' => out.push(ch),
+            ch if (ch as u32) < 0x20 => out.push(' '),
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Render a [`BatchVerification`] as a JUnit XML document.
+///
+/// Mapping:
+/// - `MATCH` → passing test case,
+/// - `MISMATCH` → `<failure>`,
+/// - `ERROR` → `<error>`,
+/// - `INSUFFICIENT_DATA` → `<skipped>`.
+///
+/// Counts therefore match [`BatchSummary`]: `tests = total`,
+/// `failures = mismatched`, `errors = errors`, `skipped = insufficient_data`.
+#[must_use]
+pub fn render_junit_xml(batch: &BatchVerification) -> String {
+    use std::fmt::Write as _;
+
+    let summary = &batch.summary;
+    let mut out = String::new();
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    let _ = writeln!(
+        out,
+        "<testsuites tests=\"{}\" failures=\"{}\" errors=\"{}\" skipped=\"{}\">",
+        summary.total, summary.mismatched, summary.errors, summary.insufficient_data
+    );
+    let _ = writeln!(
+        out,
+        "  <testsuite name=\"verify.batch\" tests=\"{}\" failures=\"{}\" errors=\"{}\" skipped=\"{}\">",
+        summary.total, summary.mismatched, summary.errors, summary.insufficient_data
+    );
+    for result in &batch.results {
+        let classname = escape_xml(&result.network);
+        let name = escape_xml(&result.contract_id);
+        match result.status {
+            VerificationStatus::Match => {
+                let _ = writeln!(
+                    out,
+                    "    <testcase classname=\"{classname}\" name=\"{name}\"/>"
+                );
+            }
+            VerificationStatus::Mismatch
+            | VerificationStatus::Error
+            | VerificationStatus::InsufficientData => {
+                let _ = writeln!(
+                    out,
+                    "    <testcase classname=\"{classname}\" name=\"{name}\">"
+                );
+                let message = bounded_xml_attr(&result.detail, JUNIT_ATTRIBUTE_CHAR_LIMIT);
+                let body = escape_xml(&result.detail);
+                match result.status {
+                    VerificationStatus::Mismatch => {
+                        let _ =
+                            writeln!(out, "      <failure message=\"{message}\">{body}</failure>");
+                    }
+                    VerificationStatus::Error => {
+                        let _ = writeln!(out, "      <error message=\"{message}\">{body}</error>");
+                    }
+                    VerificationStatus::InsufficientData => {
+                        let _ = writeln!(out, "      <skipped message=\"{message}\"/>");
+                    }
+                    VerificationStatus::Match => unreachable!(),
+                }
+                out.push_str("    </testcase>\n");
+            }
+        }
+    }
+    out.push_str("  </testsuite>\n");
+    out.push_str("</testsuites>\n");
+    out
+}
+
 /// A source of deployed contract code, keyed by executable hash.
 ///
 /// Live RPC fetching is blocked on issue #14; this trait keeps the interface
@@ -714,6 +984,9 @@ pub struct InterfaceVerification {
     /// Compatibility of the deployed interface against the local interface,
     /// when both are known.
     pub compatibility: Option<CompatibilityAssessment>,
+    /// Consistency check between the deployed executable hash and the fetched
+    /// deployed WASM bytes.
+    pub executable_hash_check: observatory_deployment::ExecutableHashCheck,
     /// Always `not_performed`: this comparison never verifies source.
     pub source_verification: String,
     /// A human-readable explanation.
@@ -744,12 +1017,17 @@ pub fn verify_interface_with_source<S: DeployedCodeSource>(
     source: &S,
 ) -> Result<InterfaceVerification> {
     let local_interface = ContractInterface::from_wasm(local_wasm).ok();
-    let deployed_interface = match &artifact.deployed_wasm_hash {
-        Some(hash) => source
-            .deployed_wasm(hash)?
-            .and_then(|bytes| ContractInterface::from_wasm(&bytes).ok()),
+    let deployed_wasm = match &artifact.deployed_wasm_hash {
+        Some(hash) => source.deployed_wasm(hash)?,
         None => None,
     };
+    let executable_hash_check = observatory_deployment::check_executable_hash(
+        artifact.deployed_wasm_hash.as_deref(),
+        deployed_wasm.as_deref(),
+    );
+    let deployed_interface = deployed_wasm
+        .as_deref()
+        .and_then(|bytes| ContractInterface::from_wasm(bytes).ok());
 
     let local_fingerprint = local_interface
         .as_ref()
@@ -794,6 +1072,7 @@ pub fn verify_interface_with_source<S: DeployedCodeSource>(
         deployed_interface_sha256: deployed_fingerprint,
         diff: interface_diff,
         compatibility,
+        executable_hash_check,
         source_verification: "not_performed".to_string(),
         detail,
     })
@@ -1114,6 +1393,214 @@ mod tests {
         assert!(value["component"]["name"].is_null());
         assert!(value["dependencies"].is_null());
         assert_eq!(value["format"], SBOM_FORMAT);
+    }
+
+    #[test]
+    fn cyclonedx_sbom_maps_dependencies_deterministically() {
+        let wasm = module_with_meta_entries(&[
+            ("name", "example-contract"),
+            ("version", "1.2.3"),
+            ("dep:soroban-sdk", "22.0.0"),
+            ("dep:serde", "1.0.200"),
+        ]);
+        let document = cyclonedx_sbom(&wasm).unwrap();
+        assert_eq!(document.bom_format, "CycloneDX");
+        assert_eq!(document.spec_version, CYCLONEDX_SPEC_VERSION);
+        assert_eq!(document.version, 1);
+        assert_eq!(document.metadata.component.name, "example-contract");
+        assert_eq!(
+            document.metadata.component.version.as_deref(),
+            Some("1.2.3")
+        );
+        assert_eq!(
+            document.metadata.component.hashes,
+            vec![CycloneDxHash {
+                alg: "SHA-256".to_string(),
+                content: observatory_wasm::artifact_fingerprint(&wasm),
+            }]
+        );
+
+        let sbom = sbom(&wasm).unwrap();
+        let dependencies = sbom.dependencies.clone().unwrap();
+        let component_names: Vec<String> = document
+            .components
+            .iter()
+            .map(|component| component.name.clone())
+            .collect();
+        assert_eq!(
+            component_names,
+            dependencies
+                .iter()
+                .map(|dependency| dependency.name.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(component_names, vec!["serde", "soroban-sdk"]);
+        assert_eq!(
+            document.components[0].purl.as_deref(),
+            Some("pkg:cargo/serde@1.0.200")
+        );
+
+        let first = serde_json::to_string(&document).unwrap();
+        let second = serde_json::to_string(&cyclonedx_sbom(&wasm).unwrap()).unwrap();
+        assert_eq!(first, second);
+        let value: serde_json::Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(value["bomFormat"], "CycloneDX");
+        assert_eq!(value["specVersion"], "1.5");
+        assert!(value.get("timestamp").is_none());
+        assert!(value["metadata"].get("timestamp").is_none());
+    }
+
+    #[test]
+    fn cyclonedx_sbom_handles_absent_data() {
+        let wasm = minimal_module();
+        let document = cyclonedx_sbom(&wasm).unwrap();
+        assert_eq!(document.metadata.component.name, "contract");
+        assert_eq!(document.metadata.component.version, None);
+        assert!(document.components.is_empty());
+    }
+
+    fn sample_batch() -> BatchVerification {
+        let result =
+            |status: VerificationStatus, contract: &str, detail: &str| VerificationResult {
+                status,
+                contract_id: contract.to_string(),
+                network: "testnet".to_string(),
+                local_wasm_hash: "aa".repeat(32),
+                deployed_wasm_hash: Some("bb".repeat(32)),
+                detail: detail.to_string(),
+            };
+        BatchVerification::from_results(vec![
+            result(VerificationStatus::Match, "Cmatch", "all good"),
+            result(
+                VerificationStatus::Mismatch,
+                "C<&\"mismatch'\">",
+                "expected <a> & \"b\" but got 'c'",
+            ),
+            result(VerificationStatus::Error, "Cerror", "rpc failed"),
+            result(
+                VerificationStatus::InsufficientData,
+                "Cmissing",
+                "no instance",
+            ),
+        ])
+    }
+
+    fn assert_well_formed_xml(xml: &str) {
+        let mut stack: Vec<String> = Vec::new();
+        let mut rest = xml;
+        while let Some(start) = rest.find('<') {
+            rest = &rest[start + 1..];
+            if let Some(after_decl) = rest.strip_prefix('?') {
+                let end = after_decl.find("?>").expect("declaration closed");
+                rest = &after_decl[end + 2..];
+                continue;
+            }
+            let end = rest.find('>').expect("tag closed");
+            let tag = &rest[..end];
+            rest = &rest[end + 1..];
+            if let Some(name) = tag.strip_prefix('/') {
+                let expected = stack.pop().expect("closing tag has opening");
+                assert_eq!(expected, name.trim());
+            } else if !tag.ends_with('/') {
+                let body = tag.trim_end_matches('/').trim();
+                let name = body
+                    .split_whitespace()
+                    .next()
+                    .expect("tag has a name")
+                    .to_string();
+                stack.push(name);
+            }
+        }
+        assert!(stack.is_empty(), "unclosed tags: {stack:?}");
+    }
+
+    #[test]
+    fn junit_renderer_maps_statuses_and_counts() {
+        let batch = sample_batch();
+        let xml = render_junit_xml(&batch);
+        assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
+        assert!(xml.contains("<testsuites tests=\"4\" failures=\"1\" errors=\"1\" skipped=\"1\">"));
+        assert!(xml.contains(
+            "<testsuite name=\"verify.batch\" tests=\"4\" failures=\"1\" errors=\"1\" skipped=\"1\">"
+        ));
+        assert!(xml.contains("<testcase classname=\"testnet\" name=\"Cmatch\"/>"));
+        assert!(xml.contains("<failure message="));
+        assert!(xml.contains("<error message="));
+        assert!(xml.contains("<skipped message="));
+        assert!(xml.contains("name=\"C&lt;&amp;&quot;mismatch&apos;&quot;&gt;\""));
+        assert!(xml.contains("expected &lt;a&gt; &amp; &quot;b&quot; but got &apos;c&apos;"));
+        assert!(!xml.contains("<a>"));
+        assert_well_formed_xml(&xml);
+    }
+
+    #[test]
+    fn junit_renderer_bounds_large_messages_in_attributes() {
+        let result = VerificationResult {
+            status: VerificationStatus::Mismatch,
+            contract_id: "Clong".to_string(),
+            network: "testnet".to_string(),
+            local_wasm_hash: "aa".repeat(32),
+            deployed_wasm_hash: None,
+            detail: format!("prefix <&> {}", "x".repeat(1000)),
+        };
+        let batch = BatchVerification::from_results(vec![result]);
+        let xml = render_junit_xml(&batch);
+        let start = xml.find("message=\"").unwrap() + "message=\"".len();
+        let end = xml[start..].find('"').unwrap() + start;
+        let attribute = &xml[start..end];
+        assert!(
+            attribute.chars().count() <= JUNIT_ATTRIBUTE_CHAR_LIMIT,
+            "attribute length {}",
+            attribute.chars().count()
+        );
+        assert!(attribute.ends_with("..."));
+        assert_well_formed_xml(&xml);
+    }
+
+    #[test]
+    fn interface_verification_reports_executable_hash_check() {
+        let wasm = module_with_spec(&[spec_function("hello", &[], Some(ScSpecTypeDef::Bool))]);
+        let hash = observatory_wasm::artifact_fingerprint(&wasm);
+        let mut artifact = artifact_for(&wasm);
+        artifact.deployed_wasm_hash = Some(hash.clone());
+
+        let verified =
+            verify_interface_with_source(&wasm, artifact.clone(), &MockSource(Some(wasm.clone())))
+                .unwrap();
+        assert_eq!(
+            verified.executable_hash_check.status,
+            observatory_deployment::ExecutableHashStatus::Verified
+        );
+
+        let mut altered = wasm.clone();
+        altered.extend(observatory_testutil::custom_section("build", b"altered"));
+        let mismatch =
+            verify_interface_with_source(&wasm, artifact.clone(), &MockSource(Some(altered)))
+                .unwrap();
+        assert_eq!(
+            mismatch.executable_hash_check.status,
+            observatory_deployment::ExecutableHashStatus::Mismatch
+        );
+        assert_ne!(
+            mismatch.executable_hash_check.expected_hash,
+            mismatch.executable_hash_check.actual_hash
+        );
+
+        let unavailable =
+            verify_interface_with_source(&wasm, artifact.clone(), &MockSource(None)).unwrap();
+        assert_eq!(
+            unavailable.executable_hash_check.status,
+            observatory_deployment::ExecutableHashStatus::Unavailable
+        );
+
+        let mut non_wasm = artifact;
+        non_wasm.deployed_wasm_hash = None;
+        let not_applicable =
+            verify_interface_with_source(&wasm, non_wasm, &MockSource(None)).unwrap();
+        assert_eq!(
+            not_applicable.executable_hash_check.status,
+            observatory_deployment::ExecutableHashStatus::NotApplicable
+        );
     }
 
     fn deployed_transport(hash_byte: u8) -> MockTransport {

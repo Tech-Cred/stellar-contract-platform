@@ -83,9 +83,15 @@ An omitted filter is a no-op.
 | Flag | Behavior |
 | ---- | -------- |
 | `--contract <ID>` | Exact contract id match. Events without a contract id, including diagnostic events emitted outside a contract, never match. |
-| `--topic <TEXT>` | Substring match against extracted topic text (symbols/strings) or rendered topics. Works for diagnostic topics such as `fn_call` and `log`. |
+| `--topic <FILTER>` | Topic filter. Plain text is a substring match against extracted topic text (symbols/strings) or rendered topics. Structured forms: `name=<text>` matches any extracted topic symbol/string exactly; `index<N>=<text>` matches the topic at 0-based position `N` exactly. Malformed structured filters (for example `name=`, `index=transfer`, or `foo=bar`) are rejected with an invalid-input error. |
 | `--type <TYPE>` | Case-insensitive event type match. `--type diagnostic` selects diagnostic events regardless of their contract id. |
 | `--limit <N>` | Applied last. |
+
+Structured topic filters are evaluated deterministically against the topic
+positions: for an event with topics `[transfer, from]`, `--topic name=transfer`
+and `--topic index0=transfer` select it, while `--topic index1=transfer` does
+not. `name=` is an exact match (unlike the substring form), so `name=transf`
+does not match `transfer`.
 
 Diagnostic events are filtered by the same rules as system and contract events.
 The only behavior worth calling out is the contract filter: it matches the

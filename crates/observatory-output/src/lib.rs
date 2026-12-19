@@ -290,6 +290,12 @@ mod tests {
                     "deployed_interface_sha256": null,
                     "diff": null,
                     "compatibility": null,
+                    "executable_hash_check": {
+                        "status": "verified",
+                        "expected_hash": "aa",
+                        "actual_hash": "aa",
+                        "detail": "deployed WASM hash matches the contract instance executable hash",
+                    },
                     "source_verification": "not_performed",
                     "detail": "interfaces are identical",
                 }),
@@ -344,6 +350,36 @@ mod tests {
                     },
                     "dependencies": null,
                     "unavailable": ["component.version", "dependencies"],
+                }),
+            ),
+            (
+                "repro.sbom.cyclonedx",
+                serde_json::json!({
+                    "bomFormat": "CycloneDX",
+                    "specVersion": "1.5",
+                    "version": 1,
+                    "metadata": {
+                        "tools": [{
+                            "vendor": "Tech-Cred",
+                            "name": TOOL_NAME,
+                            "version": "0.1.0",
+                        }],
+                        "component": {
+                            "type": "application",
+                            "name": "example-contract",
+                            "version": "1.0.0",
+                            "hashes": [{
+                                "alg": "SHA-256",
+                                "content": "0000000000000000000000000000000000000000000000000000000000000000",
+                            }],
+                        },
+                    },
+                    "components": [{
+                        "type": "library",
+                        "name": "serde",
+                        "version": "1.0.200",
+                        "purl": "pkg:cargo/serde@1.0.200",
+                    }],
                 }),
             ),
             (

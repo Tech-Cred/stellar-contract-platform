@@ -38,6 +38,20 @@
               "additionalProperties": { "type": "integer", "minimum": 0 }
             }
           }
+        },
+        "executable_hash_check": {
+          "type": "object",
+          "description": "Consistency check between the recorded executable hash and fetched deployed WASM code.",
+          "additionalProperties": false,
+          "required": ["status", "expected_hash", "actual_hash", "detail"],
+          "properties": {
+            "status": {
+              "enum": ["verified", "mismatch", "unavailable", "not_applicable", "error"]
+            },
+            "expected_hash": { "type": ["string", "null"] },
+            "actual_hash": { "type": ["string", "null"] },
+            "detail": { "type": "string" }
+          }
         }
       }
     }

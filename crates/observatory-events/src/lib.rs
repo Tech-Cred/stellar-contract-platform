@@ -91,6 +91,118 @@ struct RawScValXdr {
     data: String,
 }
 
+/// A parsed topic filter expression.
+///
+/// Supported forms:
+/// - `name=<text>` matches a topic whose extracted symbol/string text equals
+///   `<text>` at any position,
+/// - `index<N>=<text>` matches the topic at 0-based position `N` exactly,
+/// - any other text is a case-sensitive substring match against extracted topic
+///   text or rendered topics (the original behavior).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TopicFilter {
+    /// Substring match against extracted topic text or rendered topics.
+    Substring(String),
+    /// Exact match against any extracted symbol/string topic.
+    Name(String),
+    /// Exact match against the topic at a specific index.
+    Index {
+        /// 0-based topic position.
+        index: usize,
+        /// Expected topic text.
+        value: String,
+    },
+}
+
+impl TopicFilter {
+    /// Parse a topic filter expression, rejecting malformed structured filters.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invalid-input error when the expression is empty, uses a
+    /// structured prefix without a valid value, or contains an `=` that does not
+    /// match a supported `name=` or `index<N>=` form.
+    pub fn parse(input: &str) -> Result<Self> {
+        if input.is_empty() {
+            return Err(ObservatoryError::invalid("topic filter must not be empty"));
+        }
+        let expected = "expected `name=<text>`, `index<N>=<text>`, or plain text";
+        if let Some(value) = input.strip_prefix("name=") {
+            if value.is_empty() || value.contains('=') {
+                return Err(ObservatoryError::invalid(format!(
+                    "malformed topic filter `{input}`: `name=` requires a single value; {expected}"
+                )));
+            }
+            return Ok(TopicFilter::Name(value.to_string()));
+        }
+        if let Some(rest) = input.strip_prefix("index") {
+            let Some((digits, value)) = rest.split_once('=') else {
+                return Err(ObservatoryError::invalid(format!(
+                    "malformed topic filter `{input}`: {expected}"
+                )));
+            };
+            if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(ObservatoryError::invalid(format!(
+                    "malformed topic filter `{input}`: `index` must be followed by a non-negative integer; {expected}"
+                )));
+            }
+            let index = digits.parse::<usize>().map_err(|_| {
+                ObservatoryError::invalid(format!(
+                    "malformed topic filter `{input}`: topic index is out of range"
+                ))
+            })?;
+            if value.is_empty() || value.contains('=') {
+                return Err(ObservatoryError::invalid(format!(
+                    "malformed topic filter `{input}`: `index{index}=` requires a single value; {expected}"
+                )));
+            }
+            return Ok(TopicFilter::Index {
+                index,
+                value: value.to_string(),
+            });
+        }
+        if input.contains('=') {
+            return Err(ObservatoryError::invalid(format!(
+                "malformed topic filter `{input}`: {expected}"
+            )));
+        }
+        Ok(TopicFilter::Substring(input.to_string()))
+    }
+
+    fn matches(&self, event: &EventRecord) -> bool {
+        match self {
+            TopicFilter::Substring(topic) => {
+                event
+                    .topic_symbols
+                    .iter()
+                    .any(|symbol| symbol.contains(topic.as_str()))
+                    || event
+                        .topics
+                        .iter()
+                        .any(|rendered| rendered.contains(topic.as_str()))
+            }
+            TopicFilter::Name(name) => event.topic_symbols.iter().any(|symbol| symbol == name),
+            TopicFilter::Index { index, value } => {
+                topic_text_at(event, *index).is_some_and(|text| text == *value)
+            }
+        }
+    }
+}
+
+/// Extract the symbol/string text at a topic position, when it is one.
+///
+/// `raw_topics` preserves the original positions, so indexed filters are not
+/// skewed by earlier non-symbol topics. Manually constructed records without
+/// `raw_topics` fall back to the extracted `topic_symbols` vector.
+fn topic_text_at(event: &EventRecord, index: usize) -> Option<String> {
+    if let Some(raw) = event.raw_topics.get(index) {
+        return ScVal::from_xdr_base64(raw, Limits::none())
+            .ok()
+            .and_then(|value| scval_text(&value));
+    }
+    event.topic_symbols.get(index).cloned()
+}
+
 /// A filter over a set of events.
 ///
 /// Filters are applied in a fixed order: contract, then type, then topic, then
@@ -105,8 +217,8 @@ struct RawScValXdr {
 pub struct EventFilter {
     /// Only keep events for this contract id.
     pub contract: Option<String>,
-    /// Only keep events whose topic text or rendered topic contains this value.
-    pub topic: Option<String>,
+    /// Parsed topic filter (see [`TopicFilter`]).
+    pub topic: Option<TopicFilter>,
     /// Only keep events of this type.
     pub event_type: Option<String>,
     /// Keep at most this many events (applied last).
@@ -261,16 +373,10 @@ pub fn filter(events: &[EventRecord], filter: &EventFilter) -> Vec<EventRecord> 
                 .is_none_or(|kind| event.event_type.eq_ignore_ascii_case(kind))
         })
         .filter(|event| {
-            filter.topic.as_ref().is_none_or(|topic| {
-                event
-                    .topic_symbols
-                    .iter()
-                    .any(|symbol| symbol.contains(topic.as_str()))
-                    || event
-                        .topics
-                        .iter()
-                        .any(|rendered| rendered.contains(topic.as_str()))
-            })
+            filter
+                .topic
+                .as_ref()
+                .is_none_or(|topic| topic.matches(event))
         })
         .cloned()
         .collect();
@@ -625,7 +731,7 @@ mod tests {
         let topic = filter(
             &events,
             &EventFilter {
-                topic: Some("log".to_string()),
+                topic: Some(TopicFilter::Substring("log".to_string())),
                 ..Default::default()
             },
         );
@@ -703,7 +809,7 @@ mod tests {
         let by_topic = filter(
             &events,
             &EventFilter {
-                topic: Some("mint".to_string()),
+                topic: Some(TopicFilter::Substring("mint".to_string())),
                 ..Default::default()
             },
         );
@@ -718,6 +824,119 @@ mod tests {
             },
         );
         assert_eq!(by_type.len(), 1);
+    }
+
+    #[test]
+    fn parses_structured_topic_filters() {
+        assert_eq!(
+            TopicFilter::parse("name=transfer").unwrap(),
+            TopicFilter::Name("transfer".to_string())
+        );
+        assert_eq!(
+            TopicFilter::parse("index0=transfer").unwrap(),
+            TopicFilter::Index {
+                index: 0,
+                value: "transfer".to_string()
+            }
+        );
+        assert_eq!(
+            TopicFilter::parse("index12=mint").unwrap(),
+            TopicFilter::Index {
+                index: 12,
+                value: "mint".to_string()
+            }
+        );
+        assert_eq!(
+            TopicFilter::parse("transfer").unwrap(),
+            TopicFilter::Substring("transfer".to_string())
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_topic_filters() {
+        for input in [
+            "",
+            "name=",
+            "index=transfer",
+            "indexabc=transfer",
+            "index-1=transfer",
+            "index0=",
+            "foo=bar",
+            "name=transfer=extra",
+        ] {
+            assert!(
+                TopicFilter::parse(input).is_err(),
+                "`{input}` should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn structured_topic_filters_select_positions_deterministically() {
+        let events = parse_events(&fixture()).unwrap();
+        let selected = |filter: TopicFilter| {
+            filter_events(&events, Some(filter))
+                .into_iter()
+                .map(|event| event.contract_id)
+                .collect::<Vec<_>>()
+        };
+
+        // First event topics: [transfer, from]; second: [mint].
+        assert_eq!(
+            selected(TopicFilter::Name("transfer".to_string())),
+            vec![Some("CAAA".to_string())]
+        );
+        assert_eq!(
+            selected(TopicFilter::Name("from".to_string())),
+            vec![Some("CAAA".to_string())]
+        );
+        assert_eq!(
+            selected(TopicFilter::Name("mint".to_string())),
+            vec![Some("CBBB".to_string())]
+        );
+        // `name=` is exact, unlike the substring form.
+        assert!(selected(TopicFilter::Name("transf".to_string())).is_empty());
+        assert_eq!(
+            selected(TopicFilter::Index {
+                index: 0,
+                value: "transfer".to_string()
+            }),
+            vec![Some("CAAA".to_string())]
+        );
+        assert_eq!(
+            selected(TopicFilter::Index {
+                index: 1,
+                value: "from".to_string()
+            }),
+            vec![Some("CAAA".to_string())]
+        );
+        assert_eq!(
+            selected(TopicFilter::Index {
+                index: 0,
+                value: "mint".to_string()
+            }),
+            vec![Some("CBBB".to_string())]
+        );
+        assert!(selected(TopicFilter::Index {
+            index: 1,
+            value: "transfer".to_string()
+        })
+        .is_empty());
+        assert!(selected(TopicFilter::Index {
+            index: 2,
+            value: "from".to_string()
+        })
+        .is_empty());
+    }
+
+    fn filter_events(events: &[EventRecord], topic: Option<TopicFilter>) -> Vec<EventRecord> {
+        filter(
+            events,
+            &EventFilter {
+                topic,
+                ..Default::default()
+            },
+        )
     }
 
     #[test]

@@ -46,6 +46,173 @@ pub struct InstanceStorage {
     pub value_types: BTreeMap<String, usize>,
 }
 
+/// Status of the executable-hash consistency check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutableHashStatus {
+    /// Fetched WASM hashes to the executable hash recorded in the instance.
+    Verified,
+    /// Fetched WASM hashes to a different value than the instance records.
+    Mismatch,
+    /// The executable hash is known but the deployed WASM code is unavailable.
+    Unavailable,
+    /// The contract is not WASM-backed, so there is no executable hash.
+    NotApplicable,
+    /// The check could not be completed (for example an RPC or decode error).
+    Error,
+}
+
+/// Consistency check between an instance's executable hash and fetched code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExecutableHashCheck {
+    /// Outcome of the check.
+    pub status: ExecutableHashStatus,
+    /// Executable hash recorded in the contract instance, when known.
+    pub expected_hash: Option<String>,
+    /// SHA-256 of the fetched deployed WASM, when it was available.
+    pub actual_hash: Option<String>,
+    /// Human-readable explanation.
+    pub detail: String,
+}
+
+impl ExecutableHashCheck {
+    fn verified(expected: String, actual: String) -> Self {
+        ExecutableHashCheck {
+            status: ExecutableHashStatus::Verified,
+            expected_hash: Some(expected),
+            actual_hash: Some(actual),
+            detail: "deployed WASM hash matches the contract instance executable hash".to_string(),
+        }
+    }
+
+    fn mismatch(expected: String, actual: String) -> Self {
+        let detail = format!(
+            "deployed WASM hashes to {actual}, but the contract instance records {expected}"
+        );
+        ExecutableHashCheck {
+            status: ExecutableHashStatus::Mismatch,
+            expected_hash: Some(expected),
+            actual_hash: Some(actual),
+            detail,
+        }
+    }
+
+    fn unavailable(expected: Option<String>, detail: impl Into<String>) -> Self {
+        ExecutableHashCheck {
+            status: ExecutableHashStatus::Unavailable,
+            expected_hash: expected,
+            actual_hash: None,
+            detail: detail.into(),
+        }
+    }
+
+    fn not_applicable(detail: impl Into<String>) -> Self {
+        ExecutableHashCheck {
+            status: ExecutableHashStatus::NotApplicable,
+            expected_hash: None,
+            actual_hash: None,
+            detail: detail.into(),
+        }
+    }
+
+    fn error(expected: Option<String>, actual: Option<String>, detail: impl Into<String>) -> Self {
+        ExecutableHashCheck {
+            status: ExecutableHashStatus::Error,
+            expected_hash: expected,
+            actual_hash: actual,
+            detail: detail.into(),
+        }
+    }
+}
+
+/// Compare an expected executable hash with the hash of fetched WASM bytes.
+///
+/// Uses the project's artifact hash (SHA-256 over the WASM bytes). A missing
+/// expected hash is [`ExecutableHashStatus::NotApplicable`]; a known expected
+/// hash with no fetched code is [`ExecutableHashStatus::Unavailable`], never a
+/// mismatch.
+#[must_use]
+pub fn check_executable_hash(
+    expected_hash: Option<&str>,
+    wasm: Option<&[u8]>,
+) -> ExecutableHashCheck {
+    let Some(expected) = expected_hash else {
+        return ExecutableHashCheck::not_applicable(
+            "the deployed contract is not WASM-backed; there is no executable hash to verify",
+        );
+    };
+    let Some(wasm) = wasm else {
+        return ExecutableHashCheck::unavailable(
+            Some(expected.to_string()),
+            "deployed WASM code is not available for the recorded executable hash",
+        );
+    };
+    let actual = observatory_wasm::artifact_fingerprint(wasm);
+    if actual.eq_ignore_ascii_case(expected) {
+        ExecutableHashCheck::verified(expected.to_string(), actual)
+    } else {
+        ExecutableHashCheck::mismatch(expected.to_string(), actual)
+    }
+}
+
+/// Verify that deployed code fetched through `client` matches the executable
+/// hash recorded in the contract instance.
+///
+/// Missing instance entries and missing code are reported as explicit statuses.
+/// RPC and decode failures are reported as [`ExecutableHashStatus::Error`]
+/// rather than being conflated with a hash mismatch.
+pub fn verify_executable_hash<T: Transport>(
+    client: &RpcClient<T>,
+    contract_id: &str,
+) -> Result<ExecutableHashCheck> {
+    let key = contract_instance_key(contract_id)?;
+    let entries = match client.get_ledger_entries(&[key]) {
+        Ok(entries) => entries,
+        Err(error) => {
+            return Ok(ExecutableHashCheck::error(
+                None,
+                None,
+                format!("RPC failure fetching contract instance: {error}"),
+            ))
+        }
+    };
+    let Some(entry) = entries.first() else {
+        return Ok(ExecutableHashCheck::unavailable(
+            None,
+            "no contract instance entry was returned for the contract id",
+        ));
+    };
+    let expected = match decode_wasm_hash(entry) {
+        Ok(Some(hash)) => hash,
+        Ok(None) => return Ok(check_executable_hash(None, None)),
+        Err(error) => {
+            return Ok(ExecutableHashCheck::error(
+                None,
+                None,
+                format!("failed to decode contract instance: {error}"),
+            ))
+        }
+    };
+    Ok(check_fetched_code(client, Some(&expected)))
+}
+
+fn check_fetched_code<T: Transport>(
+    client: &RpcClient<T>,
+    expected: Option<&str>,
+) -> ExecutableHashCheck {
+    let Some(expected) = expected else {
+        return check_executable_hash(None, None);
+    };
+    match deployed_wasm(client, expected) {
+        Ok(wasm) => check_executable_hash(Some(expected), wasm.as_deref()),
+        Err(error) => ExecutableHashCheck::error(
+            Some(expected.to_string()),
+            None,
+            format!("RPC failure fetching deployed WASM code: {error}"),
+        ),
+    }
+}
+
 /// Information recovered about a deployed contract.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DeploymentInfo {
@@ -61,6 +228,9 @@ pub struct DeploymentInfo {
     pub found: bool,
     /// Bounded storage summary, when the instance carries a storage map.
     pub storage: Option<InstanceStorage>,
+    /// Consistency check between the recorded hash and fetched code, when run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub executable_hash_check: Option<ExecutableHashCheck>,
 }
 
 /// A contract observed on one network, ready for cross-network comparison.
@@ -78,6 +248,9 @@ pub struct NetworkContract {
     pub wasm_hash: Option<String>,
     /// Canonical fingerprint of the interface, when known.
     pub interface_sha256: Option<String>,
+    /// Consistency check between the deployed hash and fetched code, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub executable_hash_check: Option<ExecutableHashCheck>,
     /// The parsed interface, retained for diffing but not serialized.
     #[serde(skip)]
     pub interface: Option<ContractInterface>,
@@ -129,6 +302,7 @@ pub fn network_contract_from_wasm(
         contract_id: contract_id.map(str::to_string),
         wasm_hash: Some(observatory_wasm::artifact_fingerprint(wasm)),
         interface_sha256,
+        executable_hash_check: None,
         interface,
     })
 }
@@ -148,15 +322,28 @@ pub fn network_contract_from_rpc<T: Transport>(
         contract_id: Some(contract_id.to_string()),
         wasm_hash: info.wasm_hash.clone(),
         interface_sha256: None,
+        executable_hash_check: None,
         interface: None,
     };
-    if let Some(hash) = &info.wasm_hash {
-        if let Some(wasm) = deployed_wasm(client, hash)? {
-            let local = network_contract_from_wasm(network, Some(contract_id), &wasm)?;
-            contract.interface = local.interface;
-            contract.interface_sha256 = local.interface_sha256;
-        }
-    }
+    contract.executable_hash_check = Some(match &info.wasm_hash {
+        None => check_executable_hash(None, None),
+        Some(hash) => match deployed_wasm(client, hash) {
+            Ok(wasm) => {
+                let check = check_executable_hash(Some(hash), wasm.as_deref());
+                if let Some(wasm) = wasm {
+                    let local = network_contract_from_wasm(network, Some(contract_id), &wasm)?;
+                    contract.interface = local.interface;
+                    contract.interface_sha256 = local.interface_sha256;
+                }
+                check
+            }
+            Err(error) => ExecutableHashCheck::error(
+                Some(hash.clone()),
+                None,
+                format!("RPC failure fetching deployed WASM code: {error}"),
+            ),
+        },
+    });
     Ok(contract)
 }
 
@@ -316,6 +503,24 @@ pub fn inspect<T: Transport>(client: &RpcClient<T>, contract_id: &str) -> Result
     deployment_info(contract_id, entries.first())
 }
 
+/// Inspect a deployed contract and verify that fetched code matches the hash
+/// recorded in the contract instance.
+///
+/// This performs the same instance lookup as [`inspect`] and then fetches the
+/// deployed WASM code to populate [`DeploymentInfo::executable_hash_check`].
+/// Missing code and RPC failures are reported as explicit check statuses rather
+/// than failing inspection.
+pub fn inspect_with_executable_check<T: Transport>(
+    client: &RpcClient<T>,
+    contract_id: &str,
+) -> Result<DeploymentInfo> {
+    let mut info = inspect(client, contract_id)?;
+    if info.found {
+        info.executable_hash_check = Some(check_fetched_code(client, info.wasm_hash.as_deref()));
+    }
+    Ok(info)
+}
+
 /// Inspect a deployed contract using a [`LedgerEntryCache`].
 ///
 /// Repeating the same lookup with the same cache performs one RPC call.
@@ -338,6 +543,7 @@ fn deployment_info(contract_id: &str, entry: Option<&LedgerEntryResult>) -> Resu
             live_until_ledger_seq: None,
             found: false,
             storage: None,
+            executable_hash_check: None,
         });
     };
     let instance = decode_instance(entry)?;
@@ -358,6 +564,7 @@ fn deployment_info(contract_id: &str, entry: Option<&LedgerEntryResult>) -> Resu
         live_until_ledger_seq: entry.live_until_ledger_seq,
         found: true,
         storage,
+        executable_hash_check: None,
     })
 }
 
@@ -908,5 +1115,167 @@ mod tests {
         assert_eq!(contract.wasm_hash, Some(hex::encode([5u8; 32])));
         assert!(contract.interface.is_some());
         assert!(contract.interface_sha256.is_some());
+    }
+
+    fn instance_entry_hash(hash: [u8; 32]) -> LedgerEntryResult {
+        let data = LedgerEntryData::ContractData(ContractDataEntry {
+            ext: ExtensionPoint::V0,
+            contract: ScAddress::Contract(ContractId(Hash([9u8; 32]))),
+            key: ScVal::LedgerKeyContractInstance,
+            durability: ContractDataDurability::Persistent,
+            val: ScVal::ContractInstance(ScContractInstance {
+                executable: ContractExecutable::Wasm(Hash(hash)),
+                storage: None,
+            }),
+        });
+        LedgerEntryResult {
+            key: String::new(),
+            xdr: data.to_xdr_base64(Limits::none()).unwrap(),
+            last_modified_ledger_seq: Some(123),
+            live_until_ledger_seq: None,
+        }
+    }
+
+    fn instance_entry_non_wasm() -> LedgerEntryResult {
+        let data = LedgerEntryData::ContractData(ContractDataEntry {
+            ext: ExtensionPoint::V0,
+            contract: ScAddress::Contract(ContractId(Hash([9u8; 32]))),
+            key: ScVal::LedgerKeyContractInstance,
+            durability: ContractDataDurability::Persistent,
+            val: ScVal::ContractInstance(ScContractInstance {
+                executable: ContractExecutable::StellarAsset,
+                storage: None,
+            }),
+        });
+        LedgerEntryResult {
+            key: String::new(),
+            xdr: data.to_xdr_base64(Limits::none()).unwrap(),
+            last_modified_ledger_seq: Some(123),
+            live_until_ledger_seq: None,
+        }
+    }
+
+    fn sequence_transport(
+        instance: &LedgerEntryResult,
+        code: Option<&LedgerEntryResult>,
+    ) -> MockTransport {
+        let mut results =
+            vec![json!({ "entries": [ { "key": instance.key, "xdr": instance.xdr } ] })];
+        if let Some(code) = code {
+            results.push(json!({ "entries": [ { "key": code.key, "xdr": code.xdr } ] }));
+        } else {
+            results.push(json!({ "entries": [] }));
+        }
+        MockTransport::new().with_sequence("getLedgerEntries", results)
+    }
+
+    fn client_for(transport: MockTransport) -> RpcClient<MockTransport> {
+        RpcClient::new(Endpoint::parse("https://example.org").unwrap(), transport)
+    }
+
+    fn wasm_hash_bytes(wasm: &[u8]) -> ([u8; 32], String) {
+        let hex_hash = observatory_wasm::artifact_fingerprint(wasm);
+        let bytes: [u8; 32] = hex::decode(&hex_hash).unwrap().try_into().unwrap();
+        (bytes, hex_hash)
+    }
+
+    #[test]
+    fn verify_executable_hash_reports_verified_for_matching_code() {
+        let wasm = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let (hash_bytes, hash_hex) = wasm_hash_bytes(&wasm);
+        let instance = instance_entry_hash(hash_bytes);
+        let code = code_entry(&wasm);
+        let client = client_for(sequence_transport(&instance, Some(&code)));
+
+        let check = verify_executable_hash(&client, &contract_id()).unwrap();
+        assert_eq!(check.status, ExecutableHashStatus::Verified);
+        assert_eq!(check.expected_hash.as_deref(), Some(hash_hex.as_str()));
+        assert_eq!(check.actual_hash.as_deref(), Some(hash_hex.as_str()));
+    }
+
+    #[test]
+    fn verify_executable_hash_reports_mismatch_with_both_hashes() {
+        let wasm = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let (hash_bytes, expected_hex) = wasm_hash_bytes(&wasm);
+        let altered = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x01];
+        let (_, actual_hex) = wasm_hash_bytes(&altered);
+        let instance = instance_entry_hash(hash_bytes);
+        let code = code_entry(&altered);
+        let client = client_for(sequence_transport(&instance, Some(&code)));
+
+        let check = verify_executable_hash(&client, &contract_id()).unwrap();
+        assert_eq!(check.status, ExecutableHashStatus::Mismatch);
+        assert_eq!(check.expected_hash.as_deref(), Some(expected_hex.as_str()));
+        assert_eq!(check.actual_hash.as_deref(), Some(actual_hex.as_str()));
+        assert_ne!(check.expected_hash, check.actual_hash);
+        assert!(check.detail.contains(&expected_hex));
+        assert!(check.detail.contains(&actual_hex));
+    }
+
+    #[test]
+    fn verify_executable_hash_reports_unavailable_when_code_missing() {
+        let wasm = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let (hash_bytes, hash_hex) = wasm_hash_bytes(&wasm);
+        let instance = instance_entry_hash(hash_bytes);
+        let client = client_for(sequence_transport(&instance, None));
+
+        let check = verify_executable_hash(&client, &contract_id()).unwrap();
+        assert_eq!(check.status, ExecutableHashStatus::Unavailable);
+        assert_eq!(check.expected_hash.as_deref(), Some(hash_hex.as_str()));
+        assert_eq!(check.actual_hash, None);
+        assert_ne!(check.status, ExecutableHashStatus::Mismatch);
+    }
+
+    #[test]
+    fn verify_executable_hash_skips_non_wasm_instances() {
+        let instance = instance_entry_non_wasm();
+        let transport = MockTransport::new().with_result(
+            "getLedgerEntries",
+            json!({ "entries": [ { "key": instance.key, "xdr": instance.xdr } ] }),
+        );
+        let client = client_for(transport);
+
+        let check = verify_executable_hash(&client, &contract_id()).unwrap();
+        assert_eq!(check.status, ExecutableHashStatus::NotApplicable);
+        assert_eq!(check.expected_hash, None);
+        assert_eq!(check.actual_hash, None);
+    }
+
+    #[test]
+    fn verify_executable_hash_reports_rpc_failures_separately() {
+        let transport = MockTransport::new().with_error("getLedgerEntries", -32000, "boom");
+        let client = client_for(transport);
+
+        let check = verify_executable_hash(&client, &contract_id()).unwrap();
+        assert_eq!(check.status, ExecutableHashStatus::Error);
+        assert!(check.detail.contains("RPC failure"));
+        assert_ne!(check.status, ExecutableHashStatus::Mismatch);
+    }
+
+    #[test]
+    fn inspect_with_executable_check_populates_the_check() {
+        let wasm = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let (hash_bytes, _) = wasm_hash_bytes(&wasm);
+        let instance = instance_entry_hash(hash_bytes);
+        let code = code_entry(&wasm);
+        let client = client_for(sequence_transport(&instance, Some(&code)));
+
+        let info = inspect_with_executable_check(&client, &contract_id()).unwrap();
+        let check = info.executable_hash_check.expect("check populated");
+        assert_eq!(check.status, ExecutableHashStatus::Verified);
+    }
+
+    #[test]
+    fn check_executable_hash_handles_missing_inputs() {
+        let wasm = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        assert_eq!(
+            check_executable_hash(None, Some(&wasm)).status,
+            ExecutableHashStatus::NotApplicable
+        );
+        let hash = observatory_wasm::artifact_fingerprint(&wasm);
+        assert_eq!(
+            check_executable_hash(Some(&hash), None).status,
+            ExecutableHashStatus::Unavailable
+        );
     }
 }

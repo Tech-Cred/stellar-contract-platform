@@ -125,7 +125,10 @@ dependency data is reported as `unavailable`, never as an empty list. See
 With `--sbom`, emits a minimal `observatory-sbom/1` document with the component
 identity, SHA-256 artifact hash, and any `dep:` entries. Fields that cannot be
 determined are `null` and listed in `unavailable`; the command does not invent
-data. See [reproducibility.md](reproducibility.md#minimal-sbom).
+data. Add `--sbom-format cyclonedx` to emit the same dependency data as a
+CycloneDX 1.5 document (`kind: repro.sbom.cyclonedx`) instead; the default
+remains `observatory`, and `--sbom-format` requires `--sbom`. See
+[reproducibility.md](reproducibility.md#minimal-sbom).
 
 ### `config show`
 
@@ -241,3 +244,8 @@ fixture-backed RPC transport and exits with an aggregate status (`0` all match,
 configuration, then `testnet`. The JSON report (`kind: verify.batch`) contains
 each result plus `summary.total`, `matched`, `mismatched`, and
 `insufficient_data`. No artifact or repository file is written.
+
+`--format junit` renders the same batch as JUnit XML for CI test reporting
+(`tests` = total, `failures` = mismatched, `errors` = errors, `skipped` =
+insufficient_data). It is only accepted by `verify batch`; other commands reject
+it. See [verification.md](verification.md#batch-verification).
