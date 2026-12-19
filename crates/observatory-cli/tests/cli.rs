@@ -799,6 +799,116 @@ fn verify_interface_reports_a_match_against_a_fixture() {
 }
 
 #[test]
+fn verify_interface_dump_interface_writes_and_protects_the_file() {
+    let wasm = module_with_spec(&[spec_function("hello", &[], Some(ScSpecTypeDef::Bool))]);
+    let contract_id = format!("{}", stellar_strkey::Contract([9u8; 32]));
+    let fixture = deployment_fixture([7u8; 32], &wasm);
+    let wasm_file = write_temp(&wasm, ".wasm");
+    let fixture_file = write_temp(fixture.as_bytes(), ".json");
+    let directory = tempfile::tempdir().unwrap();
+    let output = directory.path().join("deployed-interface.json");
+    let base_args = [
+        "verify",
+        "interface",
+        wasm_file.path().to_str().unwrap(),
+        "--contract",
+        &contract_id,
+        "--rpc-fixture",
+        fixture_file.path().to_str().unwrap(),
+    ];
+
+    binary()
+        .args(base_args)
+        .arg("--dump-interface")
+        .arg(&output)
+        .arg("--json")
+        .assert()
+        .success();
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
+    let interface = observatory_interface::ContractInterface::from_wasm(&wasm).unwrap();
+    let expected: serde_json::Value =
+        serde_json::from_slice(&interface.canonical_json().unwrap()).unwrap();
+    assert_eq!(saved, expected);
+
+    std::fs::write(&output, "keep me").unwrap();
+    binary()
+        .args(base_args)
+        .arg("--dump-interface")
+        .arg(&output)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("interface: identical"))
+        .stderr(predicate::str::contains(
+            "refusing to overwrite existing file",
+        ));
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "keep me");
+
+    binary()
+        .args(base_args)
+        .arg("--dump-interface")
+        .arg(&output)
+        .arg("--force")
+        .assert()
+        .success();
+    let replaced = std::fs::read_to_string(&output).unwrap();
+    assert_ne!(replaced, "keep me");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&replaced).unwrap(),
+        expected
+    );
+
+    // A dump failure is reported but does not change the verification exit code.
+    let blocker = directory.path().join("not-a-directory");
+    std::fs::write(&blocker, "file").unwrap();
+    let blocked = blocker.join("nested.json");
+    let mismatch_fixture = deployment_fixture(
+        [7u8; 32],
+        &module_with_spec(&[spec_function("goodbye", &[], None)]),
+    );
+    let mismatch_file = write_temp(mismatch_fixture.as_bytes(), ".json");
+    binary()
+        .args([
+            "verify",
+            "interface",
+            wasm_file.path().to_str().unwrap(),
+            "--contract",
+            &contract_id,
+            "--rpc-fixture",
+            mismatch_file.path().to_str().unwrap(),
+            "--dump-interface",
+            blocked.to_str().unwrap(),
+            "--json",
+        ])
+        .assert()
+        .code(7)
+        .stdout(predicate::str::contains("\"interface_match\": false"))
+        .stderr(predicate::str::contains("cannot create dump directory"));
+
+    // Without a fetched deployed interface there is nothing to dump; the
+    // inconclusive verdict and exit code are unchanged.
+    let empty_fixture = write_temp(EMPTY_LEDGER_ENTRIES_FIXTURE.as_bytes(), ".json");
+    binary()
+        .args([
+            "verify",
+            "interface",
+            wasm_file.path().to_str().unwrap(),
+            "--contract",
+            &contract_id,
+            "--rpc-fixture",
+            empty_fixture.path().to_str().unwrap(),
+            "--dump-interface",
+            output.to_str().unwrap(),
+        ])
+        .assert()
+        .code(8)
+        .stdout(predicate::str::contains("interface: unknown"))
+        .stderr(predicate::str::contains(
+            "deployed interface is unavailable",
+        ));
+}
+
+#[test]
 fn deployment_compare_reports_identical_local_artifacts_as_matched() {
     let wasm = module_with_spec(&[spec_function("hello", &[], None)]);
     let left = write_temp(&wasm, ".wasm");
@@ -1353,6 +1463,329 @@ fn schema_command_does_not_require_a_config_file() {
         .success()
         .stdout(predicate::str::contains(
             "\"kind\": { \"const\": \"inspect\" }",
+        ));
+}
+
+#[test]
+fn verify_compare_classifies_sdk_versions_under_a_policy() {
+    let left = write_temp(br#"{"rssdkver":"22.0.0","rsver":"1.85.0"}"#, ".json");
+    let right = write_temp(br#"{"rssdkver":"22.0.1","rsver":"1.86.0"}"#, ".json");
+    let unparsable = write_temp(br#"{"rssdkver":"nightly","rsver":"1.86.0"}"#, ".json");
+    let left = left.path().to_str().unwrap();
+    let right = right.path().to_str().unwrap();
+    let unparsable = unparsable.path().to_str().unwrap();
+
+    let output = binary()
+        .args(["verify", "compare", left, right, "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let document: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(document["data"]["equal"], false);
+    assert_eq!(document["data"]["sdk_version"]["classification"], "patch");
+    assert_eq!(document["data"]["sdk_version"]["same_major"], true);
+    assert_eq!(document["data"]["sdk_version"]["same_minor"], true);
+    assert_eq!(document["data"]["sdk_version"]["policy"], "exact");
+    assert_eq!(document["data"]["sdk_version"]["compatible"], false);
+    assert_eq!(document["data"]["sdk_version"]["left_parsed"]["patch"], 0);
+    assert_eq!(document["data"]["sdk_version"]["right_parsed"]["patch"], 1);
+
+    binary()
+        .args([
+            "verify",
+            "compare",
+            left,
+            right,
+            "--sdk-policy",
+            "patch",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"classification\": \"patch\""))
+        .stdout(predicate::str::contains("\"policy\": \"patch\""))
+        .stdout(predicate::str::contains("\"compatible\": true"));
+
+    binary()
+        .args(["verify", "compare", left, right, "--sdk-policy", "minor"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "sdk_version: Patch (compatible: true",
+        ));
+
+    binary()
+        .args(["verify", "compare", left, right, "--sdk-policy", "bogus"])
+        .assert()
+        .code(2);
+
+    let output = binary()
+        .args(["verify", "compare", left, unparsable, "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let document: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(document["data"]["sdk_version"]["classification"], "unknown");
+    assert!(document["data"]["sdk_version"]["right_parsed"].is_null());
+    assert_eq!(document["data"]["differences"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn audit_rules_lists_every_rule_in_text_and_json() {
+    let text = binary()
+        .args(["audit", "rules"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Audit rules:"))
+        .stdout(predicate::str::contains(
+            "artifact.no-code\tWARN\tstable\tModule contains no code section",
+        ))
+        .stdout(predicate::str::contains(
+            "artifact.memory64\tWARN\texperimental\t",
+        ))
+        .stdout(predicate::str::contains("25 rules (14 experimental)"))
+        .get_output()
+        .stdout
+        .clone();
+    let quiet = binary()
+        .args(["audit", "rules", "--quiet"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Audit rules:").not())
+        .stdout(predicate::str::contains("25 rules").not())
+        .stdout(predicate::str::contains("artifact.no-code\tWARN\tstable"))
+        .get_output()
+        .stdout
+        .clone();
+    let text = String::from_utf8(text).unwrap();
+    for id in observatory_audit::RULE_IDS {
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.split('\t').next() == Some(*id))
+                .count(),
+            1,
+            "rule `{id}` must appear once in text output"
+        );
+    }
+    assert!(quiet.len() < text.len());
+
+    let first = binary()
+        .args(["audit", "rules", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let second = binary()
+        .args(["audit", "rules", "--format", "json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert_eq!(first, second, "JSON rules output must be deterministic");
+    let document: serde_json::Value = serde_json::from_slice(&first).unwrap();
+    assert_eq!(document["kind"], "audit.rules");
+    let rules = document["data"]["rules"].as_array().unwrap();
+    assert_eq!(rules.len(), observatory_audit::RULE_IDS.len());
+    let ids: Vec<&str> = rules
+        .iter()
+        .map(|rule| rule["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, observatory_audit::RULE_IDS);
+    for rule in rules {
+        let id = rule["id"].as_str().unwrap();
+        assert_eq!(
+            rule["experimental"].as_bool().unwrap(),
+            observatory_audit::EXPERIMENTAL_RULE_IDS.contains(&id)
+        );
+    }
+}
+
+#[test]
+fn verify_batch_recursive_discovers_sorted_artifacts_and_honours_depth() {
+    let wasm = module_with_spec(&[spec_function("hello", &[], Some(ScSpecTypeDef::Bool))]);
+    let contract_id = format!("{}", stellar_strkey::Contract([9u8; 32]));
+    let fixture = instance_fixture([7u8; 32]);
+    let fixture_file = write_temp(fixture.as_bytes(), ".json");
+    let fixture_path = fixture_file.path().to_str().unwrap();
+
+    let root = tempfile::tempdir().unwrap();
+    for relative in [
+        "b.wasm",
+        "a.wasm",
+        "nested/c.wasm",
+        "nested/deep/d.wasm",
+        ".hidden/ignored.wasm",
+        "target/ignored.wasm",
+        "node_modules/ignored.wasm",
+        "notes.txt",
+    ] {
+        let path = root.path().join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &wasm).unwrap();
+    }
+
+    let output = binary()
+        .args([
+            "verify",
+            "batch",
+            "--recursive",
+            root.path().to_str().unwrap(),
+            "--contract",
+            &contract_id,
+            "--rpc-fixture",
+            fixture_path,
+            "--json",
+        ])
+        .assert()
+        .code(7)
+        .stdout(predicate::str::contains("\"kind\": \"verify.batch\""))
+        .stdout(predicate::str::contains("\"total\": 4"))
+        .stdout(predicate::str::contains("\"mismatched\": 4"))
+        .get_output()
+        .stdout
+        .clone();
+    let document: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    let results = document["data"]["results"].as_array().unwrap();
+    let suffixes: Vec<String> = results
+        .iter()
+        .map(|result| {
+            let artifact = result["artifact"].as_str().unwrap().replace('\\', "/");
+            artifact
+                .rsplit_once("/")
+                .map(|(_, tail)| tail.to_string())
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(suffixes, ["a.wasm", "b.wasm", "c.wasm", "d.wasm"]);
+
+    let output = binary()
+        .args([
+            "verify",
+            "batch",
+            "--recursive",
+            root.path().to_str().unwrap(),
+            "--contract",
+            &contract_id,
+            "--rpc-fixture",
+            fixture_path,
+            "--max-depth",
+            "1",
+            "--json",
+        ])
+        .assert()
+        .code(7)
+        .get_output()
+        .stdout
+        .clone();
+    let document: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(document["data"]["summary"]["total"], 3);
+
+    let output = binary()
+        .args([
+            "verify",
+            "batch",
+            "--recursive",
+            root.path().to_str().unwrap(),
+            "--contract",
+            &contract_id,
+            "--rpc-fixture",
+            fixture_path,
+            "--max-depth",
+            "0",
+            "--json",
+        ])
+        .assert()
+        .code(7)
+        .get_output()
+        .stdout
+        .clone();
+    let document: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(document["data"]["summary"]["total"], 2);
+}
+
+#[test]
+fn verify_batch_recursive_rejects_invalid_inputs() {
+    let wasm = module_with_spec(&[spec_function("hello", &[], Some(ScSpecTypeDef::Bool))]);
+    let contract_id = format!("{}", stellar_strkey::Contract([9u8; 32]));
+    let fixture_file = write_temp(instance_fixture([7u8; 32]).as_bytes(), ".json");
+    let fixture_path = fixture_file.path().to_str().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("a.wasm"), &wasm).unwrap();
+
+    let missing = root.path().join("missing");
+    binary()
+        .args([
+            "verify",
+            "batch",
+            "--recursive",
+            missing.to_str().unwrap(),
+            "--contract",
+            &contract_id,
+            "--rpc-fixture",
+            fixture_path,
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("cannot read recursive directory"));
+
+    let empty = tempfile::tempdir().unwrap();
+    binary()
+        .args([
+            "verify",
+            "batch",
+            "--recursive",
+            empty.path().to_str().unwrap(),
+            "--contract",
+            &contract_id,
+            "--rpc-fixture",
+            fixture_path,
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("no .wasm artifacts found"));
+
+    binary()
+        .args([
+            "verify",
+            "batch",
+            "--recursive",
+            root.path().to_str().unwrap(),
+            "--rpc-fixture",
+            fixture_path,
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("--recursive requires --contract"));
+
+    let manifest = write_temp(br#"{"entries":[]}"#, ".json");
+    binary()
+        .args([
+            "verify",
+            "batch",
+            manifest.path().to_str().unwrap(),
+            "--recursive",
+            root.path().to_str().unwrap(),
+            "--contract",
+            &contract_id,
+            "--rpc-fixture",
+            fixture_path,
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("either a manifest or --recursive"));
+
+    binary()
+        .args(["verify", "batch"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(
+            "requires a manifest or --recursive",
         ));
 }
 

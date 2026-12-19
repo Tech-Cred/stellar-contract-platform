@@ -249,6 +249,15 @@ fn deployment_report_matches_golden() {
 }
 
 #[test]
+fn audit_rules_report_matches_golden() {
+    assert_golden(
+        "audit.rules",
+        0,
+        &string_args(&["audit", "rules", "--json"]),
+    );
+}
+
+#[test]
 fn verify_report_matches_golden() {
     let wasm = module_with_spec(&[spec_function("hello", &[], Some(ScSpecTypeDef::Bool))]);
     let wasm_file = write_temp(&wasm, ".wasm");

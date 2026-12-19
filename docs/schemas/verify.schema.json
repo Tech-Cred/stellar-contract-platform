@@ -20,7 +20,11 @@
         "network": { "type": "string" },
         "local_wasm_hash": { "type": "string" },
         "deployed_wasm_hash": { "type": ["string", "null"] },
-        "detail": { "type": "string" }
+        "detail": { "type": "string" },
+        "artifact": {
+          "type": "string",
+          "description": "Artifact path for recursive batch results. Omitted when unknown."
+        }
       }
     }
   }

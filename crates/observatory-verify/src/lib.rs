@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
+use std::path::{Path, PathBuf};
 
 use observatory_compat::{assess, CompatibilityAssessment, CompatibilityPolicy};
 use observatory_core::limits::MAX_SPEC_ENTRIES;
@@ -53,6 +54,9 @@ pub struct VerificationResult {
     pub deployed_wasm_hash: Option<String>,
     /// A human-readable explanation.
     pub detail: String,
+    /// Artifact path for batch results produced by recursive discovery, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<String>,
 }
 
 /// Environment metadata embedded in `contractenvmetav0`.
@@ -228,6 +232,226 @@ pub struct MetadataDifference {
     pub right: Option<String>,
 }
 
+/// A Soroban SDK version parsed conservatively into semantic components.
+///
+/// Only `major.minor.patch` with optional `-pre-release` and `+build` / `#revision`
+/// suffixes is accepted; anything else is reported as unparsable rather than
+/// guessed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ParsedSdkVersion {
+    /// Major version.
+    pub major: u64,
+    /// Minor version.
+    pub minor: u64,
+    /// Patch version.
+    pub patch: u64,
+    /// Pre-release identifiers, without the leading `-`.
+    pub pre_release: Option<String>,
+    /// Build or revision metadata, without the leading `+` or `#`.
+    pub build: Option<String>,
+}
+
+/// Parse a Soroban SDK version string, or return `None` when it is not a
+/// conservative `major.minor.patch` version with optional suffixes.
+#[must_use]
+pub fn parse_sdk_version(raw: &str) -> Option<ParsedSdkVersion> {
+    if raw.is_empty() || raw.trim() != raw {
+        return None;
+    }
+    let build_separator = raw.find(['+', '#']);
+    let (core_and_pre, build) = match build_separator {
+        Some(index) => {
+            let suffix = &raw[index + 1..];
+            if !valid_identifiers(suffix) || suffix.contains(['+', '#']) {
+                return None;
+            }
+            (&raw[..index], Some(suffix.to_string()))
+        }
+        None => (raw, None),
+    };
+    let (core, pre_release) = match core_and_pre.split_once('-') {
+        Some((core, suffix)) => {
+            if !valid_identifiers(suffix) {
+                return None;
+            }
+            (core, Some(suffix.to_string()))
+        }
+        None => (core_and_pre, None),
+    };
+    let mut parts = core.split('.');
+    let major = parse_version_number(parts.next()?)?;
+    let minor = parse_version_number(parts.next()?)?;
+    let patch = parse_version_number(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(ParsedSdkVersion {
+        major,
+        minor,
+        patch,
+        pre_release,
+        build,
+    })
+}
+
+fn parse_version_number(part: &str) -> Option<u64> {
+    if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    if part.len() > 1 && part.starts_with('0') {
+        return None;
+    }
+    part.parse().ok()
+}
+
+fn valid_identifiers(suffix: &str) -> bool {
+    !suffix.is_empty()
+        && suffix.split('.').all(|identifier| {
+            !identifier.is_empty()
+                && identifier
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
+/// How two SDK versions differ, classified by semantic version components.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SdkVersionClassification {
+    /// Raw version strings are identical and both parse.
+    Equal,
+    /// Same `major.minor.patch` and pre-release; only build/revision differs.
+    Build,
+    /// Same `major.minor.patch`; pre-release identifiers differ.
+    PreRelease,
+    /// Same major and minor; patch differs.
+    Patch,
+    /// Same major; minor differs.
+    Minor,
+    /// Major differs.
+    Major,
+    /// A version is missing or did not parse conservatively.
+    Unknown,
+}
+
+/// The highest SDK version difference accepted as compatible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SdkCompatibilityPolicy {
+    /// Only byte-identical SDK version strings are compatible (default).
+    Exact,
+    /// Patch, pre-release, and build differences with the same major/minor.
+    Patch,
+    /// Minor differences with the same major are also compatible.
+    Minor,
+    /// Any parsed difference is compatible; unknown versions never are.
+    Major,
+}
+
+impl SdkCompatibilityPolicy {
+    /// Whether `classification` is accepted under this policy.
+    #[must_use]
+    pub fn accepts(self, classification: SdkVersionClassification) -> bool {
+        use SdkVersionClassification::{Build, Equal, Minor, Patch, PreRelease, Unknown};
+        match self {
+            Self::Exact => classification == Equal,
+            Self::Patch => matches!(classification, Equal | Build | PreRelease | Patch),
+            Self::Minor => matches!(classification, Equal | Build | PreRelease | Patch | Minor),
+            Self::Major => !matches!(classification, Unknown),
+        }
+    }
+}
+
+/// Semantic comparison of the `rssdkver` values recorded by two builds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SdkVersionComparison {
+    /// Raw left `rssdkver` value, preserved verbatim.
+    pub left: Option<String>,
+    /// Raw right `rssdkver` value, preserved verbatim.
+    pub right: Option<String>,
+    /// Parsed left version, or `null` when missing or unparsable.
+    pub left_parsed: Option<ParsedSdkVersion>,
+    /// Parsed right version, or `null` when missing or unparsable.
+    pub right_parsed: Option<ParsedSdkVersion>,
+    /// Difference classification.
+    pub classification: SdkVersionClassification,
+    /// Whether both parsed versions share a major component.
+    pub same_major: Option<bool>,
+    /// Whether both parsed versions share major and minor components.
+    pub same_minor: Option<bool>,
+    /// Policy applied to decide `compatible`.
+    pub policy: SdkCompatibilityPolicy,
+    /// Whether the difference is accepted under `policy`.
+    pub compatible: bool,
+    /// Human-readable explanation.
+    pub detail: String,
+}
+
+/// Compare two optional SDK version strings under a compatibility policy.
+#[must_use]
+pub fn compare_sdk_versions(
+    left: Option<&str>,
+    right: Option<&str>,
+    policy: SdkCompatibilityPolicy,
+) -> SdkVersionComparison {
+    let left_parsed = left.and_then(parse_sdk_version);
+    let right_parsed = right.and_then(parse_sdk_version);
+    let classification = match (left, right, &left_parsed, &right_parsed) {
+        (Some(left), Some(right), Some(left_version), Some(right_version)) => {
+            if left == right {
+                SdkVersionClassification::Equal
+            } else if left_version.major != right_version.major {
+                SdkVersionClassification::Major
+            } else if left_version.minor != right_version.minor {
+                SdkVersionClassification::Minor
+            } else if left_version.patch != right_version.patch {
+                SdkVersionClassification::Patch
+            } else if left_version.pre_release != right_version.pre_release {
+                SdkVersionClassification::PreRelease
+            } else {
+                SdkVersionClassification::Build
+            }
+        }
+        _ => SdkVersionClassification::Unknown,
+    };
+    let (same_major, same_minor) = match (&left_parsed, &right_parsed) {
+        (Some(left), Some(right)) => (
+            Some(left.major == right.major),
+            Some(left.major == right.major && left.minor == right.minor),
+        ),
+        _ => (None, None),
+    };
+    let detail = match classification {
+        SdkVersionClassification::Equal => "SDK versions are identical",
+        SdkVersionClassification::Build => {
+            "SDK versions share major.minor.patch; only build metadata differs"
+        }
+        SdkVersionClassification::PreRelease => {
+            "SDK versions share major.minor.patch; pre-release identifiers differ"
+        }
+        SdkVersionClassification::Patch => {
+            "SDK versions differ in patch only (same major and minor)"
+        }
+        SdkVersionClassification::Minor => "SDK versions differ in minor (same major)",
+        SdkVersionClassification::Major => "SDK versions differ in major",
+        SdkVersionClassification::Unknown => {
+            "SDK version difference is unknown because a version is missing or unparsable"
+        }
+    };
+    SdkVersionComparison {
+        left: left.map(str::to_string),
+        right: right.map(str::to_string),
+        left_parsed,
+        right_parsed,
+        classification,
+        same_major,
+        same_minor,
+        policy,
+        compatible: policy.accepts(classification),
+        detail: detail.to_string(),
+    }
+}
+
 /// The comparison of two build metadata documents.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MetadataComparison {
@@ -237,6 +461,9 @@ pub struct MetadataComparison {
     pub compared_keys: usize,
     /// Differences, sorted by key.
     pub differences: Vec<MetadataDifference>,
+    /// Semantic comparison of `rssdkver`, present when either document records it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sdk_version: Option<SdkVersionComparison>,
 }
 
 /// Whether embedded metadata was compared against a reference artifact.
@@ -425,9 +652,23 @@ pub fn reproducibility_report(
     })
 }
 
-/// Compare two build metadata documents.
+/// Compare two build metadata documents with the default exact SDK policy.
 #[must_use]
 pub fn compare_build_metadata(left: &BuildMetadata, right: &BuildMetadata) -> MetadataComparison {
+    compare_build_metadata_with_policy(left, right, SdkCompatibilityPolicy::Exact)
+}
+
+/// Compare two build metadata documents and classify `rssdkver` differences
+/// under `policy`.
+///
+/// `equal` remains raw equality of every metadata value; `sdk_version` adds the
+/// semantic classification and compatibility verdict without changing it.
+#[must_use]
+pub fn compare_build_metadata_with_policy(
+    left: &BuildMetadata,
+    right: &BuildMetadata,
+    policy: SdkCompatibilityPolicy,
+) -> MetadataComparison {
     let mut keys: Vec<&String> = left.entries.keys().chain(right.entries.keys()).collect();
     keys.sort();
     keys.dedup();
@@ -443,10 +684,15 @@ pub fn compare_build_metadata(left: &BuildMetadata, right: &BuildMetadata) -> Me
             });
         }
     }
+    let left_sdk = left.sdk();
+    let right_sdk = right.sdk();
+    let sdk_version = (left_sdk.is_some() || right_sdk.is_some())
+        .then(|| compare_sdk_versions(left_sdk, right_sdk, policy));
     MetadataComparison {
         equal: differences.is_empty(),
         compared_keys: keys.len(),
         differences,
+        sdk_version,
     }
 }
 
@@ -619,7 +865,94 @@ pub fn verify_local_vs_deployed<T: Transport>(
         local_wasm_hash: local_hash,
         deployed_wasm_hash: deployment.wasm_hash,
         detail,
+        artifact: None,
     })
+}
+
+/// Maximum recursion depth used by [`discover_wasm_artifacts`] when no explicit
+/// limit is supplied, and the largest explicit limit accepted.
+pub const MAX_DISCOVERY_DEPTH: usize = 32;
+/// Maximum number of artifacts one recursive discovery returns.
+pub const MAX_DISCOVERED_ARTIFACTS: usize = 10_000;
+const IGNORED_DISCOVERY_DIRECTORIES: &[&str] = &["node_modules", "target"];
+
+/// Recursively discover `.wasm` files beneath `root` in lexicographic order.
+///
+/// Rules: only regular files with a case-insensitive `.wasm` extension count;
+/// hidden directories (leading `.`) and `target`/`node_modules` are skipped;
+/// symlinks are never followed; traversal depth is bounded by `max_depth`
+/// (0 inspects only `root`, the default is [`MAX_DISCOVERY_DEPTH`]) and the
+/// result count by [`MAX_DISCOVERED_ARTIFACTS`]. A missing, non-directory, or
+/// unreadable root is a validation error; an empty result is returned to the
+/// caller to reject.
+pub fn discover_wasm_artifacts(root: &Path, max_depth: Option<usize>) -> Result<Vec<PathBuf>> {
+    let metadata = std::fs::metadata(root).map_err(|error| {
+        ObservatoryError::invalid(format!(
+            "cannot read recursive directory `{}`: {error}",
+            root.display()
+        ))
+    })?;
+    if !metadata.is_dir() {
+        return Err(ObservatoryError::invalid(format!(
+            "recursive path `{}` is not a directory",
+            root.display()
+        )));
+    }
+    let limit = max_depth
+        .unwrap_or(MAX_DISCOVERY_DEPTH)
+        .min(MAX_DISCOVERY_DEPTH);
+    let mut artifacts = Vec::new();
+    let mut pending = vec![(root.to_path_buf(), 0usize)];
+    while let Some((directory, depth)) = pending.pop() {
+        let entries = std::fs::read_dir(&directory).map_err(|error| {
+            ObservatoryError::invalid(format!(
+                "cannot read directory `{}`: {error}",
+                directory.display()
+            ))
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                ObservatoryError::invalid(format!(
+                    "cannot read directory entry in `{}`: {error}",
+                    directory.display()
+                ))
+            })?;
+            let file_type = entry.file_type().map_err(|error| {
+                ObservatoryError::invalid(format!(
+                    "cannot inspect `{}`: {error}",
+                    entry.path().display()
+                ))
+            })?;
+            if file_type.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if file_type.is_dir() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with('.') || IGNORED_DISCOVERY_DIRECTORIES.contains(&name.as_ref()) {
+                    continue;
+                }
+                if depth < limit {
+                    pending.push((path, depth + 1));
+                }
+            } else if file_type.is_file()
+                && path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("wasm"))
+            {
+                artifacts.push(path);
+                if artifacts.len() > MAX_DISCOVERED_ARTIFACTS {
+                    return Err(ObservatoryError::invalid(format!(
+                        "recursive discovery exceeded the {MAX_DISCOVERED_ARTIFACTS} artifact limit"
+                    )));
+                }
+            }
+        }
+    }
+    artifacts.sort();
+    Ok(artifacts)
 }
 
 /// Aggregate counts for a batch verification.
@@ -734,6 +1067,19 @@ pub fn verify_interface<T: Transport>(
     verify_interface_with_source(local_wasm, artifact, client)
 }
 
+/// Like [`verify_interface`], also returning the canonical deployed interface
+/// that was used for the comparison when the deployed code was fetched and
+/// carried a contract specification.
+pub fn verify_interface_with_deployed_code<T: Transport>(
+    local_wasm: &[u8],
+    client: &RpcClient<T>,
+    contract_id: &str,
+    network: &str,
+) -> Result<(InterfaceVerification, Option<ContractInterface>)> {
+    let artifact = verify_local_vs_deployed(local_wasm, client, contract_id, network)?;
+    verify_interface_with_source_and_deployed(local_wasm, artifact, client)
+}
+
 /// Compare interfaces using an injected deployed-code source.
 ///
 /// The artifact identity comes from `artifact`; the deployed interface is loaded
@@ -743,6 +1089,16 @@ pub fn verify_interface_with_source<S: DeployedCodeSource>(
     artifact: VerificationResult,
     source: &S,
 ) -> Result<InterfaceVerification> {
+    Ok(verify_interface_with_source_and_deployed(local_wasm, artifact, source)?.0)
+}
+
+/// Compare interfaces using an injected source and return the canonical
+/// deployed interface used for the comparison, when one was available.
+pub fn verify_interface_with_source_and_deployed<S: DeployedCodeSource>(
+    local_wasm: &[u8],
+    artifact: VerificationResult,
+    source: &S,
+) -> Result<(InterfaceVerification, Option<ContractInterface>)> {
     let local_interface = ContractInterface::from_wasm(local_wasm).ok();
     let deployed_interface = match &artifact.deployed_wasm_hash {
         Some(hash) => source
@@ -787,16 +1143,19 @@ pub fn verify_interface_with_source<S: DeployedCodeSource>(
         _ => (None, None),
     };
 
-    Ok(InterfaceVerification {
-        artifact,
-        interface_match,
-        local_interface_sha256: local_fingerprint,
-        deployed_interface_sha256: deployed_fingerprint,
-        diff: interface_diff,
-        compatibility,
-        source_verification: "not_performed".to_string(),
-        detail,
-    })
+    Ok((
+        InterfaceVerification {
+            artifact,
+            interface_match,
+            local_interface_sha256: local_fingerprint,
+            deployed_interface_sha256: deployed_fingerprint,
+            diff: interface_diff,
+            compatibility,
+            source_verification: "not_performed".to_string(),
+            detail,
+        },
+        deployed_interface,
+    ))
 }
 
 fn parse_stream<T: ReadXdr>(bytes: &[u8]) -> Result<Vec<T>> {
@@ -1277,6 +1636,7 @@ mod tests {
             local_wasm_hash: observatory_wasm::artifact_fingerprint(local_wasm),
             deployed_wasm_hash: Some("00".repeat(32)),
             detail: String::new(),
+            artifact: None,
         }
     }
 
@@ -1327,5 +1687,199 @@ mod tests {
         assert!(result.diff.is_none());
         assert!(result.compatibility.is_none());
         assert!(result.detail.contains("could not be fetched"));
+    }
+
+    #[test]
+    fn parses_sdk_versions_conservatively_with_suffixes() {
+        assert_eq!(
+            parse_sdk_version("22.0.0"),
+            Some(ParsedSdkVersion {
+                major: 22,
+                minor: 0,
+                patch: 0,
+                pre_release: None,
+                build: None,
+            })
+        );
+        assert_eq!(
+            parse_sdk_version("22.1.3-rc.1+build.5"),
+            Some(ParsedSdkVersion {
+                major: 22,
+                minor: 1,
+                patch: 3,
+                pre_release: Some("rc.1".to_string()),
+                build: Some("build.5".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_sdk_version("22.0.0#abc123"),
+            Some(ParsedSdkVersion {
+                major: 22,
+                minor: 0,
+                patch: 0,
+                pre_release: None,
+                build: Some("abc123".to_string()),
+            })
+        );
+        for invalid in [
+            "",
+            "22.0",
+            "22.0.0.1",
+            "v22.0.0",
+            "22.0.0-",
+            "22.0.0+",
+            "22.0.0-rc..1",
+            "22.0.0 ",
+            "022.0.0",
+            "latest",
+            "22.x.0",
+            "22.0.0#abc#def",
+        ] {
+            assert_eq!(
+                parse_sdk_version(invalid),
+                None,
+                "expected unparsable: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn classifies_sdk_version_differences() {
+        let cases = [
+            ("22.0.0", "22.0.0", SdkVersionClassification::Equal),
+            ("22.0.0", "22.0.0#abc123", SdkVersionClassification::Build),
+            (
+                "22.0.0-rc.1",
+                "22.0.0-rc.2",
+                SdkVersionClassification::PreRelease,
+            ),
+            ("22.0.0", "22.0.1", SdkVersionClassification::Patch),
+            ("22.0.0", "22.1.0", SdkVersionClassification::Minor),
+            ("22.0.0", "23.0.0", SdkVersionClassification::Major),
+            ("22.0.0", "not-a-version", SdkVersionClassification::Unknown),
+            (
+                "not-a-version",
+                "not-a-version",
+                SdkVersionClassification::Unknown,
+            ),
+            ("22.0.0", "", SdkVersionClassification::Unknown),
+        ];
+        for (left, right, expected) in cases {
+            let comparison =
+                compare_sdk_versions(Some(left), Some(right), SdkCompatibilityPolicy::Exact);
+            assert_eq!(comparison.classification, expected, "{left} vs {right}");
+            assert_eq!(comparison.left.as_deref(), Some(left));
+            assert_eq!(comparison.right.as_deref(), Some(right));
+        }
+
+        let patch = compare_sdk_versions(
+            Some("22.0.0"),
+            Some("22.0.1"),
+            SdkCompatibilityPolicy::Exact,
+        );
+        assert_eq!(patch.left_parsed.as_ref().unwrap().patch, 0);
+        assert_eq!(patch.right_parsed.as_ref().unwrap().patch, 1);
+        assert_eq!(patch.same_major, Some(true));
+        assert_eq!(patch.same_minor, Some(true));
+        assert!(!patch.compatible);
+
+        let minor = compare_sdk_versions(
+            Some("22.0.0"),
+            Some("22.1.0"),
+            SdkCompatibilityPolicy::Patch,
+        );
+        assert_eq!(minor.same_major, Some(true));
+        assert_eq!(minor.same_minor, Some(false));
+        assert!(!minor.compatible);
+
+        let major = compare_sdk_versions(
+            Some("22.0.0"),
+            Some("23.0.0"),
+            SdkCompatibilityPolicy::Minor,
+        );
+        assert_eq!(major.same_major, Some(false));
+        assert_eq!(major.same_minor, Some(false));
+        assert!(!major.compatible);
+    }
+
+    #[test]
+    fn sdk_policy_accepts_only_the_configured_level() {
+        assert!(
+            compare_sdk_versions(
+                Some("22.0.0"),
+                Some("22.0.1"),
+                SdkCompatibilityPolicy::Patch
+            )
+            .compatible
+        );
+        assert!(
+            compare_sdk_versions(
+                Some("22.0.0"),
+                Some("22.1.0"),
+                SdkCompatibilityPolicy::Minor
+            )
+            .compatible
+        );
+        assert!(
+            compare_sdk_versions(
+                Some("22.0.0"),
+                Some("23.0.0"),
+                SdkCompatibilityPolicy::Major
+            )
+            .compatible
+        );
+        assert!(
+            !compare_sdk_versions(
+                Some("22.0.0"),
+                Some("not-a-version"),
+                SdkCompatibilityPolicy::Major
+            )
+            .compatible
+        );
+        assert!(
+            !compare_sdk_versions(None, Some("22.0.0"), SdkCompatibilityPolicy::Major).compatible
+        );
+    }
+
+    #[test]
+    fn metadata_comparison_includes_sdk_classification_without_blocking_other_keys() {
+        let left = BuildMetadata::from_json(&json!({
+            "rssdkver": "22.0.0",
+            "rsver": "1.85.0",
+            "profile": "release"
+        }))
+        .unwrap();
+        let right = BuildMetadata::from_json(&json!({
+            "rssdkver": "22.0.1",
+            "rsver": "1.86.0",
+            "profile": "release"
+        }))
+        .unwrap();
+
+        let exact = compare_build_metadata(&left, &right);
+        assert!(!exact.equal);
+        assert_eq!(exact.differences.len(), 2);
+        let sdk = exact.sdk_version.as_ref().expect("sdk comparison");
+        assert_eq!(sdk.classification, SdkVersionClassification::Patch);
+        assert_eq!(sdk.policy, SdkCompatibilityPolicy::Exact);
+        assert!(!sdk.compatible);
+
+        let patch =
+            compare_build_metadata_with_policy(&left, &right, SdkCompatibilityPolicy::Patch);
+        assert!(!patch.equal);
+        assert!(patch.sdk_version.as_ref().unwrap().compatible);
+
+        let unparsable = BuildMetadata::from_json(&json!({ "rssdkver": "nightly" })).unwrap();
+        let comparison = compare_build_metadata(&unparsable, &left);
+        let sdk = comparison.sdk_version.as_ref().unwrap();
+        assert_eq!(sdk.classification, SdkVersionClassification::Unknown);
+        assert!(sdk.left_parsed.is_none());
+        assert_eq!(sdk.right_parsed.as_ref().unwrap().major, 22);
+        assert_eq!(comparison.differences.len(), 3);
+
+        let neither = BuildMetadata::from_json(&json!({ "rsver": "1.85.0" })).unwrap();
+        assert!(compare_build_metadata(&neither, &neither)
+            .sdk_version
+            .is_none());
     }
 }

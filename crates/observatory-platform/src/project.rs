@@ -803,11 +803,14 @@ mod tests {
     #[test]
     fn resolved_view_applies_profile_overrides() {
         let config = ProjectConfig::parse(
-            "profile: public\n\
-             analysis:\n  compatibility:\n    policy: strict\n\
-             rpc:\n  endpoint: https://base.example.org\n\
-             profiles:\n  testnet:\n    endpoint: https://testnet.example.org\n    policy: lenient\n\
-               public:\n    policy: lenient\n",
+            concat!(
+                "profile: public\n",
+                "analysis:\n  compatibility:\n    policy: strict\n",
+                "rpc:\n  endpoint: https://base.example.org\n",
+                "profiles:\n",
+                "  testnet:\n    endpoint: https://testnet.example.org\n    policy: lenient\n",
+                "  public:\n    policy: lenient\n",
+            ),
             ConfigFormat::Yaml,
         )
         .unwrap();

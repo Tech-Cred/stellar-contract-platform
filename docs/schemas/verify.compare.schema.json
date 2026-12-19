@@ -29,7 +29,59 @@
               "right": { "type": ["string", "null"] }
             }
           }
+        },
+        "sdk_version": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "left",
+            "right",
+            "left_parsed",
+            "right_parsed",
+            "classification",
+            "same_major",
+            "same_minor",
+            "policy",
+            "compatible",
+            "detail"
+          ],
+          "properties": {
+            "left": { "type": ["string", "null"] },
+            "right": { "type": ["string", "null"] },
+            "left_parsed": { "$ref": "#/$defs/parsed_sdk_version" },
+            "right_parsed": { "$ref": "#/$defs/parsed_sdk_version" },
+            "classification": {
+              "enum": [
+                "equal",
+                "build",
+                "pre_release",
+                "patch",
+                "minor",
+                "major",
+                "unknown"
+              ]
+            },
+            "same_major": { "type": ["boolean", "null"] },
+            "same_minor": { "type": ["boolean", "null"] },
+            "policy": { "enum": ["exact", "patch", "minor", "major"] },
+            "compatible": { "type": "boolean" },
+            "detail": { "type": "string" }
+          }
         }
+      }
+    }
+  },
+  "$defs": {
+    "parsed_sdk_version": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["major", "minor", "patch", "pre_release", "build"],
+      "properties": {
+        "major": { "type": "integer", "minimum": 0 },
+        "minor": { "type": "integer", "minimum": 0 },
+        "patch": { "type": "integer", "minimum": 0 },
+        "pre_release": { "type": ["string", "null"] },
+        "build": { "type": ["string", "null"] }
       }
     }
   }

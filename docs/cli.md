@@ -105,9 +105,25 @@ Compares the local artifact hash against the deployed executable hash.
 These are the defaults. `ci.fail_on` in the project configuration selects which
 statuses fail; see [verification.md](verification.md#artifact-verification).
 
+### `audit rules`
+
+Lists every audit rule exactly once, sorted by rule id, with its default
+severity, `stable` or `experimental` status, and short description. Text mode
+prints tab-separated columns; `--quiet` omits the heading and summary line.
+`--json` / `--format json` emits the `audit.rules` report envelope with the same
+registry used by `inspect --security`, configuration validation, and
+suppressions. See [security.md](security.md#rules).
+
+`verify interface` also accepts `--dump-interface <FILE>` (with optional
+`--force` to replace an existing file) to save the fetched deployed canonical
+interface JSON; see [verification.md](verification.md#dumping-the-deployed-interface).
+
 ### `verify metadata <FILE>` and `verify compare <LEFT> <RIGHT>`
 
-Parse and compare build metadata JSON documents.
+Parse and compare build metadata JSON documents. `verify compare` reports the
+semantic `rssdkver` classification and accepts `--sdk-policy
+<exact|patch|minor|major>` (default `exact`); see
+[verification.md](verification.md#sdk-version-compatibility).
 
 ### `repro <WASM> [--reference <WASM>]`
 
@@ -241,3 +257,27 @@ fixture-backed RPC transport and exits with an aggregate status (`0` all match,
 configuration, then `testnet`. The JSON report (`kind: verify.batch`) contains
 each result plus `summary.total`, `matched`, `mismatched`, and
 `insufficient_data`. No artifact or repository file is written.
+
+### Recursive batch discovery
+
+`verify batch --recursive <DIR> --contract <ID> --rpc-fixture <FILE>` discovers
+built artifacts under a directory tree and verifies each one with the same
+batch model, reporting, and exit codes as manifest mode. It cannot be combined
+with a positional manifest; use one or the other.
+
+Discovery rules:
+
+- only regular files whose extension is `.wasm` (case-insensitive) are
+  candidates;
+- hidden directories (names starting with `.`) and `target`/`node_modules` are
+  skipped;
+- symlinks are never followed, so traversal cannot escape `DIR` or loop;
+- `--max-depth <N>` bounds directory recursion (`0` inspects only `DIR`; the
+  default and maximum are `32`), and discovery fails past `10,000` artifacts;
+- results are sorted lexicographically by path and each result includes its
+  `artifact` path.
+
+A missing/non-directory `DIR`, an empty tree, a missing `--contract` or
+`--rpc-fixture`, or a malformed fixture is an input/usage error (exit `2`).
+Per-artifact read or verification failures become `ERROR` entries in the batch
+instead of aborting the remaining artifacts.

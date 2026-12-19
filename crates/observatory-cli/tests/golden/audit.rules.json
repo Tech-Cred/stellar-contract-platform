@@ -1,0 +1,160 @@
+{
+  "data": {
+    "rules": [
+      {
+        "default_severity": "WARN",
+        "description": "More than one Soroban metadata section is present",
+        "experimental": true,
+        "id": "artifact.duplicate-metadata-section"
+      },
+      {
+        "default_severity": "WARN",
+        "description": "Module declares a 64-bit linear memory, which Soroban does not use",
+        "experimental": true,
+        "id": "artifact.memory64"
+      },
+      {
+        "default_severity": "WARN",
+        "description": "Soroban metadata is present but the module has no code section",
+        "experimental": true,
+        "id": "artifact.metadata-without-code"
+      },
+      {
+        "default_severity": "WARN",
+        "description": "Soroban metadata is present but there is no `contractspecv0` section",
+        "experimental": true,
+        "id": "artifact.metadata-without-contract-spec"
+      },
+      {
+        "default_severity": "WARN",
+        "description": "Module contains no code section",
+        "experimental": false,
+        "id": "artifact.no-code"
+      },
+      {
+        "default_severity": "WARN",
+        "description": "Module has no `contractspecv0` section and may not be a Soroban contract",
+        "experimental": true,
+        "id": "artifact.no-contract-spec"
+      },
+      {
+        "default_severity": "WARN",
+        "description": "Module declares no linear memory",
+        "experimental": true,
+        "id": "artifact.no-memory"
+      },
+      {
+        "default_severity": "WARN",
+        "description": "Contract specification section is unusually large",
+        "experimental": true,
+        "id": "artifact.oversized-spec"
+      },
+      {
+        "default_severity": "WARN",
+        "description": "Import, export, or custom-section listing was truncated",
+        "experimental": false,
+        "id": "artifact.truncated-report"
+      },
+      {
+        "default_severity": "ERROR",
+        "description": "Event declares more than two prefix topics",
+        "experimental": false,
+        "id": "event.too-many-prefix-topics"
+      },
+      {
+        "default_severity": "WARN",
+        "description": "Function has duplicate parameter names",
+        "experimental": true,
+        "id": "function.duplicate-param"
+      },
+      {
+        "default_severity": "ERROR",
+        "description": "Function has an empty name",
+        "experimental": false,
+        "id": "function.empty-name"
+      },
+      {
+        "default_severity": "ERROR",
+        "description": "Function parameter references an unknown type",
+        "experimental": false,
+        "id": "function.unknown-type"
+      },
+      {
+        "default_severity": "ERROR",
+        "description": "Event name is declared more than once",
+        "experimental": false,
+        "id": "interface.duplicate-event"
+      },
+      {
+        "default_severity": "ERROR",
+        "description": "Function name is declared more than once",
+        "experimental": false,
+        "id": "interface.duplicate-function"
+      },
+      {
+        "default_severity": "ERROR",
+        "description": "Type name is declared more than once",
+        "experimental": false,
+        "id": "interface.duplicate-type"
+      },
+      {
+        "default_severity": "WARN",
+        "description": "Interface declares no public entities",
+        "experimental": true,
+        "id": "interface.empty"
+      },
+      {
+        "default_severity": "WARN",
+        "description": "Interface declares types or events but no functions",
+        "experimental": true,
+        "id": "interface.no-functions"
+      },
+      {
+        "default_severity": "WARN",
+        "description": "Name mixes ASCII and non-ASCII letters (possible homoglyph)",
+        "experimental": true,
+        "id": "naming.mixed-script"
+      },
+      {
+        "default_severity": "WARN",
+        "description": "Name contains zero-width or control characters",
+        "experimental": true,
+        "id": "naming.zero-width"
+      },
+      {
+        "default_severity": "ERROR",
+        "description": "Specification validation found an inconsistency",
+        "experimental": false,
+        "id": "spec.error"
+      },
+      {
+        "default_severity": "WARN",
+        "description": "Specification validation found an informational issue",
+        "experimental": false,
+        "id": "spec.info"
+      },
+      {
+        "default_severity": "WARN",
+        "description": "Specification validation found a warning",
+        "experimental": false,
+        "id": "spec.warning"
+      },
+      {
+        "default_severity": "WARN",
+        "description": "Union or enum declares a case more than once",
+        "experimental": true,
+        "id": "type.duplicate-case"
+      },
+      {
+        "default_severity": "WARN",
+        "description": "Struct declares a field more than once",
+        "experimental": true,
+        "id": "type.duplicate-field"
+      }
+    ]
+  },
+  "kind": "audit.rules",
+  "schema_version": "1.0",
+  "tool": "stellar-contract-platform",
+  "version": "<version>"
+}

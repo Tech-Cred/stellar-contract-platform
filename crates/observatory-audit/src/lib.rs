@@ -235,106 +235,186 @@ pub const RULE_IDS: &[&str] = &[
     "type.duplicate-field",
 ];
 
-/// Short SARIF descriptions, sorted by rule id like [`RULE_IDS`].
+/// Metadata for one audit rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct RuleMetadata {
+    /// Stable rule id.
+    pub id: &'static str,
+    /// Severity emitted when the rule is not overridden.
+    pub default_severity: FindingSeverity,
+    /// Whether the rule is excluded from the default rule set.
+    pub experimental: bool,
+    /// Short description also used in SARIF.
+    pub description: &'static str,
+}
+
+/// Every audit rule with its default severity, experimental status, and short
+/// description, sorted by rule id like [`RULE_IDS`].
 ///
-/// A test keeps the two lists in sync. These are the same bounded heuristics
-/// documented in `docs/security.md`; none of them is a security certification.
-const RULE_DESCRIPTIONS: &[(&str, &str)] = &[
-    (
-        "artifact.duplicate-metadata-section",
-        "More than one Soroban metadata section is present",
-    ),
-    (
-        "artifact.memory64",
-        "Module declares a 64-bit linear memory, which Soroban does not use",
-    ),
-    (
-        "artifact.metadata-without-code",
-        "Soroban metadata is present but the module has no code section",
-    ),
-    (
-        "artifact.metadata-without-contract-spec",
-        "Soroban metadata is present but there is no `contractspecv0` section",
-    ),
-    ("artifact.no-code", "Module contains no code section"),
-    (
-        "artifact.no-contract-spec",
-        "Module has no `contractspecv0` section and may not be a Soroban contract",
-    ),
-    ("artifact.no-memory", "Module declares no linear memory"),
-    (
-        "artifact.oversized-spec",
-        "Contract specification section is unusually large",
-    ),
-    (
-        "artifact.truncated-report",
-        "Import, export, or custom-section listing was truncated",
-    ),
-    (
-        "event.too-many-prefix-topics",
-        "Event declares more than two prefix topics",
-    ),
-    (
-        "function.duplicate-param",
-        "Function has duplicate parameter names",
-    ),
-    ("function.empty-name", "Function has an empty name"),
-    (
-        "function.unknown-type",
-        "Function parameter references an unknown type",
-    ),
-    (
-        "interface.duplicate-event",
-        "Event name is declared more than once",
-    ),
-    (
-        "interface.duplicate-function",
-        "Function name is declared more than once",
-    ),
-    (
-        "interface.duplicate-type",
-        "Type name is declared more than once",
-    ),
-    ("interface.empty", "Interface declares no public entities"),
-    (
-        "interface.no-functions",
-        "Interface declares types or events but no functions",
-    ),
-    (
-        "naming.mixed-script",
-        "Name mixes ASCII and non-ASCII letters (possible homoglyph)",
-    ),
-    (
-        "naming.zero-width",
-        "Name contains zero-width or control characters",
-    ),
-    (
-        "spec.error",
-        "Specification validation found an inconsistency",
-    ),
-    (
-        "spec.info",
-        "Specification validation found an informational issue",
-    ),
-    ("spec.warning", "Specification validation found a warning"),
-    (
-        "type.duplicate-case",
-        "Union or enum declares a case more than once",
-    ),
-    (
-        "type.duplicate-field",
-        "Struct declares a field more than once",
-    ),
+/// A test keeps the registry, [`RULE_IDS`], [`EXPERIMENTAL_RULE_IDS`], and the
+/// rule table in `docs/security.md` in sync. None of these bounded heuristics is
+/// a security certification.
+pub const RULE_REGISTRY: &[RuleMetadata] = &[
+    RuleMetadata {
+        id: "artifact.duplicate-metadata-section",
+        default_severity: FindingSeverity::Warn,
+        experimental: true,
+        description: "More than one Soroban metadata section is present",
+    },
+    RuleMetadata {
+        id: "artifact.memory64",
+        default_severity: FindingSeverity::Warn,
+        experimental: true,
+        description: "Module declares a 64-bit linear memory, which Soroban does not use",
+    },
+    RuleMetadata {
+        id: "artifact.metadata-without-code",
+        default_severity: FindingSeverity::Warn,
+        experimental: true,
+        description: "Soroban metadata is present but the module has no code section",
+    },
+    RuleMetadata {
+        id: "artifact.metadata-without-contract-spec",
+        default_severity: FindingSeverity::Warn,
+        experimental: true,
+        description: "Soroban metadata is present but there is no `contractspecv0` section",
+    },
+    RuleMetadata {
+        id: "artifact.no-code",
+        default_severity: FindingSeverity::Warn,
+        experimental: false,
+        description: "Module contains no code section",
+    },
+    RuleMetadata {
+        id: "artifact.no-contract-spec",
+        default_severity: FindingSeverity::Warn,
+        experimental: true,
+        description: "Module has no `contractspecv0` section and may not be a Soroban contract",
+    },
+    RuleMetadata {
+        id: "artifact.no-memory",
+        default_severity: FindingSeverity::Warn,
+        experimental: true,
+        description: "Module declares no linear memory",
+    },
+    RuleMetadata {
+        id: "artifact.oversized-spec",
+        default_severity: FindingSeverity::Warn,
+        experimental: true,
+        description: "Contract specification section is unusually large",
+    },
+    RuleMetadata {
+        id: "artifact.truncated-report",
+        default_severity: FindingSeverity::Warn,
+        experimental: false,
+        description: "Import, export, or custom-section listing was truncated",
+    },
+    RuleMetadata {
+        id: "event.too-many-prefix-topics",
+        default_severity: FindingSeverity::Error,
+        experimental: false,
+        description: "Event declares more than two prefix topics",
+    },
+    RuleMetadata {
+        id: "function.duplicate-param",
+        default_severity: FindingSeverity::Warn,
+        experimental: true,
+        description: "Function has duplicate parameter names",
+    },
+    RuleMetadata {
+        id: "function.empty-name",
+        default_severity: FindingSeverity::Error,
+        experimental: false,
+        description: "Function has an empty name",
+    },
+    RuleMetadata {
+        id: "function.unknown-type",
+        default_severity: FindingSeverity::Error,
+        experimental: false,
+        description: "Function parameter references an unknown type",
+    },
+    RuleMetadata {
+        id: "interface.duplicate-event",
+        default_severity: FindingSeverity::Error,
+        experimental: false,
+        description: "Event name is declared more than once",
+    },
+    RuleMetadata {
+        id: "interface.duplicate-function",
+        default_severity: FindingSeverity::Error,
+        experimental: false,
+        description: "Function name is declared more than once",
+    },
+    RuleMetadata {
+        id: "interface.duplicate-type",
+        default_severity: FindingSeverity::Error,
+        experimental: false,
+        description: "Type name is declared more than once",
+    },
+    RuleMetadata {
+        id: "interface.empty",
+        default_severity: FindingSeverity::Warn,
+        experimental: true,
+        description: "Interface declares no public entities",
+    },
+    RuleMetadata {
+        id: "interface.no-functions",
+        default_severity: FindingSeverity::Warn,
+        experimental: true,
+        description: "Interface declares types or events but no functions",
+    },
+    RuleMetadata {
+        id: "naming.mixed-script",
+        default_severity: FindingSeverity::Warn,
+        experimental: true,
+        description: "Name mixes ASCII and non-ASCII letters (possible homoglyph)",
+    },
+    RuleMetadata {
+        id: "naming.zero-width",
+        default_severity: FindingSeverity::Warn,
+        experimental: true,
+        description: "Name contains zero-width or control characters",
+    },
+    RuleMetadata {
+        id: "spec.error",
+        default_severity: FindingSeverity::Error,
+        experimental: false,
+        description: "Specification validation found an inconsistency",
+    },
+    RuleMetadata {
+        id: "spec.info",
+        default_severity: FindingSeverity::Warn,
+        experimental: false,
+        description: "Specification validation found an informational issue",
+    },
+    RuleMetadata {
+        id: "spec.warning",
+        default_severity: FindingSeverity::Warn,
+        experimental: false,
+        description: "Specification validation found a warning",
+    },
+    RuleMetadata {
+        id: "type.duplicate-case",
+        default_severity: FindingSeverity::Warn,
+        experimental: true,
+        description: "Union or enum declares a case more than once",
+    },
+    RuleMetadata {
+        id: "type.duplicate-field",
+        default_severity: FindingSeverity::Warn,
+        experimental: true,
+        description: "Struct declares a field more than once",
+    },
 ];
 
 /// Canonical repository URL used in SARIF `informationUri` and rule `helpUri`.
 const REPOSITORY_URL: &str = "https://github.com/AyinkxLab/stellar-contract-platform";
 
 fn rule_description(id: &str) -> &'static str {
-    RULE_DESCRIPTIONS
+    RULE_REGISTRY
         .iter()
-        .find(|(rule, _)| *rule == id)
-        .map_or("Audit rule", |(_, description)| description)
+        .find(|rule| rule.id == id)
+        .map_or("Audit rule", |rule| rule.description)
 }
 
 /// Documentation anchor for a rule in `docs/security.md`: the lowercased id.
@@ -1702,11 +1782,66 @@ mod tests {
 
     #[test]
     fn rule_descriptions_cover_the_registry() {
-        let ids: Vec<&str> = RULE_DESCRIPTIONS.iter().map(|(id, _)| *id).collect();
+        let ids: Vec<&str> = RULE_REGISTRY.iter().map(|rule| rule.id).collect();
         assert_eq!(ids, RULE_IDS);
-        for (id, description) in RULE_DESCRIPTIONS {
-            assert!(!description.trim().is_empty(), "empty description for {id}");
+        for rule in RULE_REGISTRY {
+            assert!(
+                !rule.description.trim().is_empty(),
+                "empty description for {}",
+                rule.id
+            );
         }
+    }
+
+    #[test]
+    fn rule_registry_matches_documented_rules() {
+        let doc = include_str!("../../../docs/security.md");
+        let mut documented = BTreeMap::new();
+        for line in doc.lines() {
+            let Some(rest) = line.strip_prefix("| <a id=\"") else {
+                continue;
+            };
+            let Some((_, rest)) = rest.split_once("></a>`") else {
+                continue;
+            };
+            let Some((id, rest)) = rest.split_once('`') else {
+                continue;
+            };
+            let columns: Vec<&str> = rest.split('|').map(str::trim).collect();
+            let severity = match columns.get(1).copied() {
+                Some("ERROR") => FindingSeverity::Error,
+                Some("WARN") => FindingSeverity::Warn,
+                other => panic!("unexpected documented severity for `{id}`: {other:?}"),
+            };
+            let experimental = match columns.get(2).copied() {
+                Some("yes") => true,
+                Some("no") => false,
+                other => panic!("unexpected documented experimental flag for `{id}`: {other:?}"),
+            };
+            assert!(
+                documented.insert(id, (severity, experimental)).is_none(),
+                "duplicate documented rule `{id}`"
+            );
+        }
+        let registry: BTreeMap<&str, (FindingSeverity, bool)> = RULE_REGISTRY
+            .iter()
+            .map(|rule| (rule.id, (rule.default_severity, rule.experimental)))
+            .collect();
+        assert_eq!(documented, registry);
+    }
+
+    #[test]
+    fn rule_registry_matches_rule_id_lists() {
+        for rule in RULE_REGISTRY {
+            assert!(RULE_IDS.contains(&rule.id));
+            assert_eq!(
+                rule.experimental,
+                EXPERIMENTAL_RULE_IDS.contains(&rule.id),
+                "experimental flag mismatch for {}",
+                rule.id
+            );
+        }
+        assert_eq!(RULE_REGISTRY.len(), RULE_IDS.len());
     }
 
     #[test]

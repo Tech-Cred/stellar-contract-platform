@@ -66,6 +66,13 @@ checks report each duplicated name once.
 
 Rules marked `experimental` may change. Heuristic ids are stable for CI.
 
+`audit rules` prints the same registry from `observatory-audit` without opening
+this document: one line per rule with its id, default severity (`WARN` or
+`ERROR`), `stable`/`experimental` status, and short description. With
+`--format json` (or `--json`) it emits the `audit.rules` report envelope; the
+registry order is deterministic and sorted by rule id. `--quiet` omits the text
+heading and summary counts.
+
 ### Configuration
 
 `inspect --security` reads the `audit` block from the project configuration:

@@ -148,6 +148,9 @@ enum Command {
     /// Verify a local artifact against a deployment, or compare build metadata.
     #[command(subcommand)]
     Verify(VerifyCommand),
+    /// Inspect audit rules and their metadata.
+    #[command(subcommand)]
+    Audit(AuditCommand),
     /// Report embedded environment and build metadata for reproducibility.
     Repro {
         /// Path to a `.wasm` file.
@@ -257,6 +260,12 @@ enum VerifyCommand {
         /// Network label (defaults to the project config, then `testnet`).
         #[arg(long)]
         network: Option<String>,
+        /// Save the fetched deployed canonical interface JSON to FILE.
+        #[arg(long, value_name = "FILE")]
+        dump_interface: Option<PathBuf>,
+        /// Overwrite FILE when `--dump-interface` is set.
+        #[arg(long, requires = "dump_interface")]
+        force: bool,
     },
     /// Parse and print a build metadata JSON document.
     Metadata {
@@ -269,11 +278,26 @@ enum VerifyCommand {
         left: PathBuf,
         /// Right metadata JSON file.
         right: PathBuf,
+        /// Highest SDK version difference accepted as compatible.
+        #[arg(long, value_enum, default_value_t = SdkPolicyArg::Exact)]
+        sdk_policy: SdkPolicyArg,
     },
-    /// Verify every artifact listed in a batch manifest.
+    /// Verify every artifact listed in a batch manifest or discovered recursively.
     Batch {
         /// JSON manifest with an `entries` array (see docs/cli.md).
-        manifest: PathBuf,
+        manifest: Option<PathBuf>,
+        /// Discover `.wasm` artifacts under DIR instead of reading a manifest.
+        #[arg(long, value_name = "DIR")]
+        recursive: Option<PathBuf>,
+        /// Contract id applied to every artifact discovered with `--recursive`.
+        #[arg(long, requires = "recursive")]
+        contract: Option<String>,
+        /// JSON fixture applied to every artifact discovered with `--recursive`.
+        #[arg(long, value_name = "FILE", requires = "recursive")]
+        rpc_fixture: Option<PathBuf>,
+        /// Maximum directory depth beneath `--recursive` (0 = only DIR itself).
+        #[arg(long, requires = "recursive")]
+        max_depth: Option<usize>,
         /// Fallback network for entries that omit `network`.
         #[arg(long)]
         network: Option<String>,
@@ -294,6 +318,12 @@ struct BatchEntry {
     rpc_fixture: PathBuf,
     #[serde(default)]
     network: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+enum AuditCommand {
+    /// List every audit rule with severity, experimental status, and description.
+    Rules,
 }
 
 #[derive(Debug, Subcommand)]
@@ -348,6 +378,29 @@ enum ApiCommand {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum SdkPolicyArg {
+    /// Only byte-identical SDK versions are compatible.
+    Exact,
+    /// Patch-level differences with the same major/minor are compatible.
+    Patch,
+    /// Minor-level differences with the same major are also compatible.
+    Minor,
+    /// Any parsed difference is compatible.
+    Major,
+}
+
+impl From<SdkPolicyArg> for observatory_verify::SdkCompatibilityPolicy {
+    fn from(value: SdkPolicyArg) -> Self {
+        match value {
+            SdkPolicyArg::Exact => Self::Exact,
+            SdkPolicyArg::Patch => Self::Patch,
+            SdkPolicyArg::Minor => Self::Minor,
+            SdkPolicyArg::Major => Self::Major,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 enum FormatArg {
     /// Human-readable text.
     #[value(alias = "human")]
@@ -378,6 +431,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::Fingerprint { .. } => "fingerprint",
         Command::Deployment(_) => "deployment",
         Command::Verify(_) => "verify",
+        Command::Audit(_) => "audit",
         Command::Repro { .. } => "repro",
         Command::Api(_) => "api",
         Command::Config(_) => "config",
@@ -388,6 +442,10 @@ fn command_name(command: &Command) -> &'static str {
 }
 
 const SCHEMAS: &[(&str, &str)] = &[
+    (
+        "audit.rules",
+        include_str!("../../../docs/schemas/audit.rules.schema.json"),
+    ),
     (
         "compat",
         include_str!("../../../docs/schemas/compat.schema.json"),
@@ -623,7 +681,9 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
             if let Some(section) = section {
                 payload["section"] = section;
             }
-            emit(format, cli.compact, "inspect", &payload, || print_inspect(&payload))?;
+            emit(format, cli.compact, "inspect", &payload, || {
+                print_inspect(&payload)
+            })?;
             Ok(ObservatoryExit::Success)
         }
         Command::Spec {
@@ -659,11 +719,15 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
                 if empty {
                     return Err(ObservatoryError::invalid(format!("no type named `{name}`")));
                 }
-                emit(format, cli.compact, "spec.type", &payload, || print_type(&spec, name))?;
+                emit(format, cli.compact, "spec.type", &payload, || {
+                    print_type(&spec, name)
+                })?;
                 return Ok(ObservatoryExit::Success);
             }
             let payload = serde_json::json!({ "spec": &spec, "summary": &summary });
-            emit(format, cli.compact, "spec", &payload, || print_spec(&spec, &summary))?;
+            emit(format, cli.compact, "spec", &payload, || {
+                print_spec(&spec, &summary)
+            })?;
             Ok(ObservatoryExit::Success)
         }
         Command::Events {
@@ -705,7 +769,9 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
                 "returned": filtered.len(),
                 "events": filtered,
             });
-            emit(format, cli.compact, "events", &payload, || print_events(&payload))?;
+            emit(format, cli.compact, "events", &payload, || {
+                print_events(&payload)
+            })?;
             Ok(ObservatoryExit::Success)
         }
         Command::Diff { old, new, markdown } => {
@@ -742,7 +808,9 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
             let old_interface = load_interface(old)?;
             let new_interface = load_interface(new)?;
             let assessment = assess(&old_interface, &new_interface, policy);
-            emit(format, cli.compact, "compat", &assessment, || print_compat(&assessment))?;
+            emit(format, cli.compact, "compat", &assessment, || {
+                print_compat(&assessment)
+            })?;
             Ok(match assessment.status {
                 CompatibilityStatus::Incompatible => ObservatoryExit::Incompatible,
                 _ => ObservatoryExit::Success,
@@ -785,7 +853,9 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
                 let _ = Endpoint::parse(url)?;
             }
             let info = observatory_deployment::inspect(&client, contract)?;
-            emit(format, cli.compact, "deployment", &info, || print_deployment(&info))?;
+            emit(format, cli.compact, "deployment", &info, || {
+                print_deployment(&info)
+            })?;
             Ok(ObservatoryExit::Success)
         }
         Command::Deployment(DeploymentCommand::Compare {
@@ -811,9 +881,13 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
                 right_fixture.as_deref(),
             )?;
             let comparison = observatory_deployment::compare_networks(left, right);
-            emit(format, cli.compact, "deployment.compare", &comparison, || {
-                print_network_comparison(&comparison)
-            })?;
+            emit(
+                format,
+                cli.compact,
+                "deployment.compare",
+                &comparison,
+                || print_network_comparison(&comparison),
+            )?;
             Ok(ObservatoryExit::Success)
         }
         Command::Verify(VerifyCommand::Artifact {
@@ -828,7 +902,9 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
             let network = resolve_network(&project, network);
             let result =
                 observatory_verify::verify_local_vs_deployed(&bytes, &client, contract, &network)?;
-            emit(format, cli.compact, "verify", &result, || print_verification(&result))?;
+            emit(format, cli.compact, "verify", &result, || {
+                print_verification(&result)
+            })?;
             Ok(verification_exit(result.status, &failures))
         }
         Command::Verify(VerifyCommand::Interface {
@@ -836,15 +912,32 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
             contract,
             rpc_fixture,
             network,
+            dump_interface,
+            force,
         }) => {
             let failures = verification_failure_policy(&project)?;
             let bytes = observatory_wasm::load_file(wasm)?;
             let client = fixture_client(rpc_fixture)?;
             let network = resolve_network(&project, network);
-            let result = observatory_verify::verify_interface(&bytes, &client, contract, &network)?;
+            let (result, deployed_interface) =
+                observatory_verify::verify_interface_with_deployed_code(
+                    &bytes, &client, contract, &network,
+                )?;
             emit(format, cli.compact, "verify.interface", &result, || {
                 print_interface_verification(&result);
             })?;
+            if let Some(path) = dump_interface {
+                let dump = match &deployed_interface {
+                    Some(interface) => write_dumped_interface(path, interface, *force),
+                    None => Err(ObservatoryError::invalid(format!(
+                        "deployed interface is unavailable; cannot dump to `{}`",
+                        path.display()
+                    ))),
+                };
+                if let Err(error) = dump {
+                    emit_dump_error(format, &error);
+                }
+            }
             let status = match result.interface_match {
                 Some(true) => VerificationStatus::Match,
                 Some(false) => VerificationStatus::Mismatch,
@@ -862,10 +955,18 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
             })?;
             Ok(ObservatoryExit::Success)
         }
-        Command::Verify(VerifyCommand::Compare { left, right }) => {
+        Command::Verify(VerifyCommand::Compare {
+            left,
+            right,
+            sdk_policy,
+        }) => {
             let left = observatory_verify::BuildMetadata::from_json(&read_json(left)?)?;
             let right = observatory_verify::BuildMetadata::from_json(&read_json(right)?)?;
-            let comparison = observatory_verify::compare_build_metadata(&left, &right);
+            let comparison = observatory_verify::compare_build_metadata_with_policy(
+                &left,
+                &right,
+                (*sdk_policy).into(),
+            );
             emit(format, cli.compact, "verify.compare", &comparison, || {
                 println!("equal: {}", comparison.equal);
                 for difference in &comparison.differences {
@@ -876,36 +977,131 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
                         difference.right.as_deref().unwrap_or("<none>")
                     );
                 }
+                if let Some(sdk) = &comparison.sdk_version {
+                    println!(
+                        "sdk_version: {:?} (compatible: {}, policy: {:?})",
+                        sdk.classification, sdk.compatible, sdk.policy
+                    );
+                    println!("  {}", sdk.detail);
+                }
             })?;
             Ok(ObservatoryExit::Success)
         }
-        Command::Verify(VerifyCommand::Batch { manifest, network }) => {
+        Command::Verify(VerifyCommand::Batch {
+            manifest,
+            recursive,
+            contract,
+            rpc_fixture,
+            max_depth,
+            network,
+        }) => {
             let failures = verification_failure_policy(&project)?;
-            let value = read_json(manifest)?;
-            let manifest: BatchManifest = serde_json::from_value(value).map_err(|error| {
-                ObservatoryError::invalid(format!("invalid batch manifest: {error}"))
-            })?;
-            if manifest.entries.is_empty() {
-                return Err(ObservatoryError::invalid(
-                    "batch manifest must contain at least one entry",
-                ));
-            }
-            let mut results = Vec::with_capacity(manifest.entries.len());
-            for entry in &manifest.entries {
-                let bytes = observatory_wasm::load_file(&entry.artifact)?;
-                let client = fixture_client(&entry.rpc_fixture)?;
-                let choice = entry.network.clone().or_else(|| network.clone());
-                let network = resolve_network(&project, &choice);
-                results.push(observatory_verify::verify_local_vs_deployed(
-                    &bytes,
-                    &client,
-                    &entry.contract,
-                    &network,
-                )?);
-            }
+            let results = match (manifest, recursive) {
+                (Some(_), Some(_)) => {
+                    return Err(ObservatoryError::invalid(
+                        "verify batch accepts either a manifest or --recursive <DIR>, not both",
+                    ));
+                }
+                (None, None) => {
+                    return Err(ObservatoryError::invalid(
+                        "verify batch requires a manifest or --recursive <DIR>",
+                    ));
+                }
+                (Some(manifest), None) => {
+                    let value = read_json(manifest)?;
+                    let manifest: BatchManifest =
+                        serde_json::from_value(value).map_err(|error| {
+                            ObservatoryError::invalid(format!("invalid batch manifest: {error}"))
+                        })?;
+                    if manifest.entries.is_empty() {
+                        return Err(ObservatoryError::invalid(
+                            "batch manifest must contain at least one entry",
+                        ));
+                    }
+                    let mut results = Vec::with_capacity(manifest.entries.len());
+                    for entry in &manifest.entries {
+                        let bytes = observatory_wasm::load_file(&entry.artifact)?;
+                        let client = fixture_client(&entry.rpc_fixture)?;
+                        let choice = entry.network.clone().or_else(|| network.clone());
+                        let network = resolve_network(&project, &choice);
+                        results.push(observatory_verify::verify_local_vs_deployed(
+                            &bytes,
+                            &client,
+                            &entry.contract,
+                            &network,
+                        )?);
+                    }
+                    results
+                }
+                (None, Some(directory)) => {
+                    let contract = contract.as_deref().ok_or_else(|| {
+                        ObservatoryError::invalid("--recursive requires --contract")
+                    })?;
+                    let rpc_fixture = rpc_fixture.as_ref().ok_or_else(|| {
+                        ObservatoryError::invalid("--recursive requires --rpc-fixture")
+                    })?;
+                    // Validate the shared fixture once so a malformed fixture is a
+                    // usage/input error rather than an error on every artifact.
+                    fixture_client(rpc_fixture)?;
+                    let paths = observatory_verify::discover_wasm_artifacts(directory, *max_depth)?;
+                    if paths.is_empty() {
+                        return Err(ObservatoryError::invalid(format!(
+                            "no .wasm artifacts found under `{}`",
+                            directory.display()
+                        )));
+                    }
+                    let resolved_network = resolve_network(&project, network);
+                    let mut results = Vec::with_capacity(paths.len());
+                    for path in paths {
+                        let artifact = path.display().to_string();
+                        let mut result = match observatory_wasm::load_file(&path) {
+                            Ok(bytes) => match fixture_client(rpc_fixture) {
+                                Ok(client) => match observatory_verify::verify_local_vs_deployed(
+                                    &bytes,
+                                    &client,
+                                    contract,
+                                    &resolved_network,
+                                ) {
+                                    Ok(result) => result,
+                                    Err(error) => batch_entry_error(
+                                        contract,
+                                        &resolved_network,
+                                        &artifact,
+                                        format!("verification failed: {error}"),
+                                    ),
+                                },
+                                Err(error) => batch_entry_error(
+                                    contract,
+                                    &resolved_network,
+                                    &artifact,
+                                    format!("invalid rpc fixture: {error}"),
+                                ),
+                            },
+                            Err(error) => batch_entry_error(
+                                contract,
+                                &resolved_network,
+                                &artifact,
+                                format!("cannot read artifact: {error}"),
+                            ),
+                        };
+                        result.artifact = Some(artifact);
+                        results.push(result);
+                    }
+                    results
+                }
+            };
             let batch = observatory_verify::BatchVerification::from_results(results);
-            emit(format, cli.compact, "verify.batch", &batch, || print_batch(&batch))?;
+            emit(format, cli.compact, "verify.batch", &batch, || {
+                print_batch(&batch)
+            })?;
             Ok(verification_exit(batch.status(), &failures))
+        }
+        Command::Audit(AuditCommand::Rules) => {
+            let payload = serde_json::json!({ "rules": observatory_audit::RULE_REGISTRY });
+            emit(format, cli.compact, "audit.rules", &payload, || {
+                print_audit_rules(cli.quiet);
+            })?;
+            Ok(ObservatoryExit::Success)
         }
         Command::Repro {
             wasm,
@@ -1020,7 +1216,7 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
         }
         Command::Config(ConfigCommand::Show) => {
             let resolved = project.resolved(cli.profile.as_deref(), config_path.as_deref())?;
-            emit(format, "config.show", &resolved, || {
+            emit(format, cli.compact, "config.show", &resolved, || {
                 print_config(&resolved);
             })?;
             Ok(ObservatoryExit::Success)
@@ -1268,6 +1464,94 @@ fn emit_error(format: OutputFormat, error: &ObservatoryError) {
             );
         }
         OutputFormat::Human | OutputFormat::Sarif => eprintln!("error: {error}"),
+    }
+}
+
+/// Report a non-fatal failure on stderr without disturbing the JSON report on
+/// stdout or the command's exit code.
+fn emit_dump_error(format: OutputFormat, error: &ObservatoryError) {
+    match format {
+        OutputFormat::Json => {
+            eprintln!(
+                "{}",
+                ErrorReport::from_error(error).to_json().unwrap_or_default()
+            );
+        }
+        OutputFormat::Human | OutputFormat::Sarif => eprintln!("error: {error}"),
+    }
+}
+
+/// Atomically write the deployed canonical interface JSON to `path`, refusing
+/// to replace an existing file unless `force` is set.
+fn write_dumped_interface(path: &Path, interface: &ContractInterface, force: bool) -> Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(0);
+    let bytes = interface.canonical_json()?;
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            ObservatoryError::Io(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot create dump directory `{}`: {error}",
+                    parent.display()
+                ),
+            ))
+        })?;
+    }
+    let file_name = path.file_name().map_or_else(
+        || "interface".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let temporary = path.with_file_name(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed)
+    ));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary)?;
+        file.write_all(&bytes)?;
+        file.flush()
+    })();
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(ObservatoryError::Io(std::io::Error::new(
+            error.kind(),
+            format!("cannot write interface dump `{}`: {error}", path.display()),
+        )));
+    }
+    let publish = if force {
+        std::fs::rename(&temporary, path)
+    } else {
+        std::fs::hard_link(&temporary, path).and_then(|()| std::fs::remove_file(&temporary))
+    };
+    match publish {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::remove_file(&temporary);
+            if !force && path.exists() {
+                Err(ObservatoryError::invalid(format!(
+                    "refusing to overwrite existing file `{}`; pass --force to replace it",
+                    path.display()
+                )))
+            } else {
+                Err(ObservatoryError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!("cannot write interface dump `{}`: {error}", path.display()),
+                )))
+            }
+        }
     }
 }
 
@@ -1731,6 +2015,46 @@ fn print_verification(result: &observatory_verify::VerificationResult) {
     println!("local_wasm_hash: {}", result.local_wasm_hash);
     if let Some(deployed) = &result.deployed_wasm_hash {
         println!("deployed_wasm_hash: {deployed}");
+    }
+}
+
+fn print_audit_rules(quiet: bool) {
+    let rules = observatory_audit::RULE_REGISTRY;
+    if !quiet {
+        println!("Audit rules:");
+    }
+    for rule in rules {
+        let severity = match rule.default_severity {
+            observatory_audit::FindingSeverity::Error => "ERROR",
+            observatory_audit::FindingSeverity::Warn => "WARN",
+        };
+        let status = if rule.experimental {
+            "experimental"
+        } else {
+            "stable"
+        };
+        println!("{}\t{severity}\t{status}\t{}", rule.id, rule.description);
+    }
+    if !quiet {
+        let experimental = rules.iter().filter(|rule| rule.experimental).count();
+        println!("{} rules ({experimental} experimental)", rules.len());
+    }
+}
+
+fn batch_entry_error(
+    contract: &str,
+    network: &str,
+    artifact: &str,
+    detail: String,
+) -> observatory_verify::VerificationResult {
+    observatory_verify::VerificationResult {
+        status: VerificationStatus::Error,
+        contract_id: contract.to_string(),
+        network: network.to_string(),
+        local_wasm_hash: String::new(),
+        deployed_wasm_hash: None,
+        detail,
+        artifact: Some(artifact.to_string()),
     }
 }
 

@@ -254,6 +254,17 @@ mod tests {
                 serde_json::json!({ "status": "PASS", "findings": [] }),
             ),
             (
+                "audit.rules",
+                serde_json::json!({
+                    "rules": [{
+                        "id": "artifact.no-code",
+                        "default_severity": "WARN",
+                        "experimental": false,
+                        "description": "Module contains no code section",
+                    }],
+                }),
+            ),
+            (
                 "deployment",
                 serde_json::json!({
                     "contract_id": "C...",
@@ -300,7 +311,35 @@ mod tests {
             ),
             (
                 "verify.compare",
-                serde_json::json!({ "equal": true, "compared_keys": 1, "differences": [] }),
+                serde_json::json!({
+                    "equal": true,
+                    "compared_keys": 1,
+                    "differences": [],
+                    "sdk_version": {
+                        "left": "22.0.0",
+                        "right": "22.0.0",
+                        "left_parsed": {
+                            "major": 22,
+                            "minor": 0,
+                            "patch": 0,
+                            "pre_release": null,
+                            "build": null,
+                        },
+                        "right_parsed": {
+                            "major": 22,
+                            "minor": 0,
+                            "patch": 0,
+                            "pre_release": null,
+                            "build": null,
+                        },
+                        "classification": "equal",
+                        "same_major": true,
+                        "same_minor": true,
+                        "policy": "exact",
+                        "compatible": true,
+                        "detail": "SDK versions are identical",
+                    },
+                }),
             ),
             (
                 "repro",
