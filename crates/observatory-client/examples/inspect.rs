@@ -46,6 +46,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    let jobs = client.list_jobs(Some(10), None)?;
+    println!("jobs: {}", jobs.count);
+
     let fingerprint = client.fingerprint(&wasm)?;
     println!("interface: {:?}", fingerprint.interface_sha256);
     println!(

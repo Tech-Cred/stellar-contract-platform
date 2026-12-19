@@ -503,7 +503,22 @@ impl Api {
             decision.reset_after_secs.to_string(),
         ));
         response.headers.extend(self.cors_headers(request));
+        self.apply_security_headers(&mut response);
         response
+    }
+
+    fn apply_security_headers(&self, response: &mut Response) {
+        for (name, value) in self.config.security_headers.effective_headers() {
+            if let Some(existing) = response
+                .headers
+                .iter_mut()
+                .find(|(header, _)| header.eq_ignore_ascii_case(&name))
+            {
+                existing.1 = value;
+            } else {
+                response.headers.push((name, value));
+            }
+        }
     }
 
     fn dispatch(
@@ -2060,6 +2075,116 @@ mod tests {
         let response = api.handle(&request, "ip", 0);
         assert_eq!(response.status, 403);
         assert!(header_value(&response, "Access-Control-Allow-Origin").is_none());
+    }
+
+    fn assert_default_security_headers(response: &Response) {
+        assert_eq!(
+            header_value(response, "X-Content-Type-Options"),
+            Some("nosniff")
+        );
+        assert_eq!(
+            header_value(response, "Referrer-Policy"),
+            Some("no-referrer")
+        );
+        assert_eq!(header_value(response, "Cache-Control"), Some("no-store"));
+        for name in ["X-Content-Type-Options", "Referrer-Policy", "Cache-Control"] {
+            assert_eq!(
+                response
+                    .headers
+                    .iter()
+                    .filter(|(header, _)| header.eq_ignore_ascii_case(name))
+                    .count(),
+                1,
+                "{name} should appear exactly once"
+            );
+        }
+    }
+
+    #[test]
+    fn security_headers_apply_to_success_error_and_preflight_responses() {
+        let api = cors_api(&["https://app.example.com"]);
+        let success = api.handle(&get("/api/v1/health"), "ip", 0);
+        assert_eq!(success.status, 200);
+        assert_default_security_headers(&success);
+
+        let not_found = api.handle(&get("/api/v1/nope"), "ip", 0);
+        assert_eq!(not_found.status, 404);
+        assert_default_security_headers(&not_found);
+
+        let unauthorized = api.handle(
+            &post(
+                "/api/v1/contracts/inspect",
+                serde_json::json!({ "wasm_base64": contract() }),
+            ),
+            "ip",
+            0,
+        );
+        assert_eq!(unauthorized.status, 401);
+        assert_default_security_headers(&unauthorized);
+
+        let mut preflight = get("/api/v1/contracts/inspect");
+        preflight.method = "OPTIONS".to_string();
+        preflight
+            .headers
+            .insert("origin".to_string(), "https://app.example.com".to_string());
+        preflight.headers.insert(
+            "access-control-request-method".to_string(),
+            "POST".to_string(),
+        );
+        let response = api.handle(&preflight, "ip", 0);
+        assert_eq!(response.status, 204);
+        assert_default_security_headers(&response);
+        assert_eq!(
+            header_value(&response, "Access-Control-Allow-Origin"),
+            Some("https://app.example.com")
+        );
+    }
+
+    #[test]
+    fn configured_security_headers_override_and_can_be_disabled() {
+        let mut config = PlatformConfig::default();
+        config.security_headers.disabled = vec!["Referrer-Policy".to_string()];
+        config.security_headers.headers.insert(
+            "cache-control".to_string(),
+            "private, max-age=60".to_string(),
+        );
+        config
+            .security_headers
+            .headers
+            .insert("X-Frame-Options".to_string(), "DENY".to_string());
+        let api = Api::new(config);
+        for response in [
+            api.handle(&get("/api/v1/health"), "ip", 0),
+            api.handle(&get("/api/v1/nope"), "ip", 0),
+        ] {
+            assert_eq!(
+                header_value(&response, "X-Content-Type-Options"),
+                Some("nosniff")
+            );
+            assert_eq!(
+                header_value(&response, "Cache-Control"),
+                Some("private, max-age=60")
+            );
+            assert_eq!(header_value(&response, "X-Frame-Options"), Some("DENY"));
+            assert!(header_value(&response, "Referrer-Policy").is_none());
+            assert_eq!(
+                response
+                    .headers
+                    .iter()
+                    .filter(|(name, _)| name.eq_ignore_ascii_case("Cache-Control"))
+                    .count(),
+                1
+            );
+        }
+
+        let mut config = PlatformConfig::default();
+        config.security_headers.enabled = false;
+        let api = Api::new(config);
+        let response = api.handle(&get("/api/v1/health"), "ip", 0);
+        assert!(header_value(&response, "X-Content-Type-Options").is_none());
+        assert!(header_value(&response, "Referrer-Policy").is_none());
+        assert!(header_value(&response, "Cache-Control").is_none());
+        assert!(header_value(&response, "Content-Type").is_some());
     }
 
     fn api_with_admin() -> (Api, String) {

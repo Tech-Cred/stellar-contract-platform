@@ -21,6 +21,7 @@
 //! Requests are bounded: artifacts larger than the engine limit are rejected
 //! before encoding, and response bodies are capped. Redirects are not followed.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -33,7 +34,7 @@ use observatory_output::Report;
 use observatory_spec::{ContractSpec, SpecReport};
 use observatory_wasm::WasmReport;
 use serde::de::DeserializeOwned;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Default per-request timeout.
@@ -41,6 +42,195 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Default maximum response body size (8 MiB).
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Default maximum number of attempts for a retried request.
+pub const DEFAULT_MAX_RETRY_ATTEMPTS: u32 = 3;
+
+/// Default delay before the first retry.
+pub const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_millis(200);
+
+/// Default cap on the delay between retries.
+pub const DEFAULT_RETRY_MAX_DELAY: Duration = Duration::from_secs(2);
+
+/// Statuses retried by default: request timeout, rate limit, and server errors.
+pub const DEFAULT_RETRYABLE_STATUSES: &[u16] = &[408, 429, 500, 502, 503, 504];
+
+/// A blocking clock, injectable so retry tests never wait.
+pub trait RetryClock: Send + Sync {
+    /// Sleep for `duration`.
+    fn sleep(&self, duration: Duration);
+}
+
+/// The wall clock used for retry delays outside tests.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemRetryClock;
+
+impl RetryClock for SystemRetryClock {
+    fn sleep(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
+
+#[derive(Clone)]
+struct ClockHandle(Arc<dyn RetryClock>);
+
+impl std::fmt::Debug for ClockHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("RetryClock")
+    }
+}
+
+/// A bounded retry policy for transient API failures.
+///
+/// Retries are opt-in: a client built without [`ClientBuilder::retry`] makes
+/// exactly one attempt per request. Delays grow exponentially from
+/// [`RetryPolicy::base_delay`] and are capped at [`RetryPolicy::max_delay`]. A
+/// numeric `Retry-After` header on a retryable response overrides the backoff
+/// delay but is also capped at `max_delay`.
+///
+/// Only idempotent requests (reads and side-effect-free analysis calls) are
+/// retried by default. Mutating calls such as key creation, job creation, and
+/// webhook changes need [`RetryPolicy::retry_non_idempotent`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryPolicy {
+    max_attempts: u32,
+    base_delay: Duration,
+    max_delay: Duration,
+    retryable_statuses: Vec<u16>,
+    retry_non_idempotent: bool,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        RetryPolicy {
+            max_attempts: DEFAULT_MAX_RETRY_ATTEMPTS,
+            base_delay: DEFAULT_RETRY_BASE_DELAY,
+            max_delay: DEFAULT_RETRY_MAX_DELAY,
+            retryable_statuses: DEFAULT_RETRYABLE_STATUSES.to_vec(),
+            retry_non_idempotent: false,
+        }
+    }
+}
+
+impl RetryPolicy {
+    /// Build a policy, rejecting zero attempts, zero base delay, or a cap
+    /// below the base delay.
+    pub fn new(
+        max_attempts: u32,
+        base_delay: Duration,
+        max_delay: Duration,
+    ) -> Result<Self, ClientError> {
+        if max_attempts == 0 {
+            return Err(ClientError::Config(
+                "retry attempts must be greater than zero".to_string(),
+            ));
+        }
+        if base_delay.is_zero() {
+            return Err(ClientError::Config(
+                "retry base delay must be greater than zero".to_string(),
+            ));
+        }
+        if max_delay < base_delay {
+            return Err(ClientError::Config(
+                "retry maximum delay must not be smaller than the base delay".to_string(),
+            ));
+        }
+        Ok(RetryPolicy {
+            max_attempts,
+            base_delay,
+            max_delay,
+            ..RetryPolicy::default()
+        })
+    }
+
+    /// Replace the retryable HTTP statuses.
+    ///
+    /// Statuses outside 400..=599 are ignored because successful statuses are
+    /// never errors. An empty list disables status retries while transport
+    /// failures remain retryable.
+    #[must_use]
+    pub fn retryable_statuses(mut self, statuses: impl IntoIterator<Item = u16>) -> Self {
+        self.retryable_statuses = statuses
+            .into_iter()
+            .filter(|status| (400..=599).contains(status))
+            .collect();
+        self.retryable_statuses.sort_unstable();
+        self.retryable_statuses.dedup();
+        self
+    }
+
+    /// Allow retrying requests with side effects.
+    #[must_use]
+    pub fn retry_non_idempotent(mut self, allow: bool) -> Self {
+        self.retry_non_idempotent = allow;
+        self
+    }
+
+    /// The maximum number of attempts, including the first.
+    #[must_use]
+    pub fn max_attempts(&self) -> u32 {
+        self.max_attempts
+    }
+
+    /// The delay before the first retry.
+    #[must_use]
+    pub fn base_delay(&self) -> Duration {
+        self.base_delay
+    }
+
+    /// The delay cap.
+    #[must_use]
+    pub fn max_delay(&self) -> Duration {
+        self.max_delay
+    }
+
+    /// The retryable HTTP statuses.
+    #[must_use]
+    pub fn statuses(&self) -> &[u16] {
+        &self.retryable_statuses
+    }
+
+    /// Whether mutating requests may be retried.
+    #[must_use]
+    pub fn retries_non_idempotent(&self) -> bool {
+        self.retry_non_idempotent
+    }
+
+    /// Whether `status` is retryable under this policy.
+    #[must_use]
+    pub fn is_retryable_status(&self, status: u16) -> bool {
+        self.retryable_statuses.contains(&status)
+    }
+
+    /// The delay after failed attempt `attempt` (1-based): `base * 2^(n-1)`,
+    /// capped at [`RetryPolicy::max_delay`].
+    #[must_use]
+    pub fn delay_for(&self, attempt: u32) -> Duration {
+        let factor = 1u32 << attempt.saturating_sub(1).min(31);
+        self.base_delay.saturating_mul(factor).min(self.max_delay)
+    }
+
+    /// Whether `error` is transient under this policy.
+    #[must_use]
+    pub fn retries(&self, error: &ClientError) -> bool {
+        match error {
+            ClientError::Transport(_) => true,
+            ClientError::Api { status, .. } => self.is_retryable_status(*status),
+            _ => false,
+        }
+    }
+}
+
+struct AttemptFailure {
+    error: ClientError,
+    retry_after: Option<Duration>,
+}
+
+impl AttemptFailure {
+    fn new(error: ClientError, retry_after: Option<Duration>) -> Self {
+        AttemptFailure { error, retry_after }
+    }
+}
 
 /// A typed error returned by the client.
 #[derive(Debug, thiserror::Error)]
@@ -261,6 +451,408 @@ pub struct FingerprintResponse {
     pub interface_sha256: Option<String>,
 }
 
+/// Role assigned to an API key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApiRole {
+    /// Read-only access.
+    Viewer,
+    /// Viewer plus analysis.
+    Developer,
+    /// Developer plus webhook management.
+    Maintainer,
+    /// Full access including key management.
+    Admin,
+}
+
+impl ApiRole {
+    /// The wire name.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ApiRole::Viewer => "viewer",
+            ApiRole::Developer => "developer",
+            ApiRole::Maintainer => "maintainer",
+            ApiRole::Admin => "admin",
+        }
+    }
+}
+
+/// A narrowable API-key permission scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiScope {
+    /// Read health information.
+    ReadHealth,
+    /// Read version information.
+    ReadVersion,
+    /// Run contract analyses.
+    RunAnalysis,
+    /// Manage webhook subscriptions.
+    ManageWebhooks,
+    /// Manage API keys.
+    ManageKeys,
+}
+
+/// One page of a paginated API response.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Page<T> {
+    /// Items on this page.
+    pub items: Vec<T>,
+    /// Number of items on this page.
+    pub count: usize,
+    /// Whether more items follow.
+    pub has_more: bool,
+    /// Opaque cursor for the next page, when `has_more` is true.
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+}
+
+/// A normalized contract event returned by the events endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct EventRecord {
+    /// Contract id, when known.
+    #[serde(default)]
+    pub contract_id: Option<String>,
+    /// Ledger sequence, when known.
+    #[serde(default)]
+    pub ledger: Option<u32>,
+    /// Transaction hash, when known.
+    #[serde(default)]
+    pub tx_hash: Option<String>,
+    /// Event type: `system`, `contract`, or `diagnostic`.
+    #[serde(default)]
+    pub event_type: String,
+    /// Rendered topics, in order.
+    #[serde(default)]
+    pub topics: Vec<String>,
+    /// Base64-encoded XDR topics.
+    #[serde(default)]
+    pub raw_topics: Vec<String>,
+    /// Text extracted from topics.
+    #[serde(default)]
+    pub topic_symbols: Vec<String>,
+    /// Rendered event data.
+    #[serde(default)]
+    pub data: String,
+    /// Base64-encoded XDR event data.
+    #[serde(default)]
+    pub raw_data: String,
+}
+
+/// Request body for the fixture-backed events endpoint.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct EventsRequest {
+    /// Event fixture: array, object with an `events` array, event object, or
+    /// base64 `ContractEvent`.
+    pub fixture: Value,
+    /// Only keep events for this contract id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contract: Option<String>,
+    /// Only keep events whose topic matches this text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    /// Only keep events of this type.
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub event_type: Option<String>,
+    /// Maximum number of events to return.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+impl EventsRequest {
+    /// Build an events request for a fixture with no filters.
+    #[must_use]
+    pub fn new(fixture: Value) -> Self {
+        EventsRequest {
+            fixture,
+            contract: None,
+            topic: None,
+            event_type: None,
+            limit: None,
+        }
+    }
+}
+
+/// Lifecycle state of a background job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobState {
+    /// Waiting to run.
+    Queued,
+    /// Currently running.
+    Running,
+    /// Finished successfully.
+    Succeeded,
+    /// Failed permanently.
+    Failed,
+    /// Cancelled before starting.
+    Cancelled,
+}
+
+/// A background job.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Job {
+    /// Stable job id.
+    pub id: String,
+    /// Caller-defined kind.
+    pub kind: String,
+    /// Current state.
+    pub state: JobState,
+    /// Attempts started so far.
+    pub attempts: u32,
+    /// Attempt budget.
+    pub max_attempts: u32,
+    /// Idempotency key, when supplied.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    /// Creation timestamp.
+    #[serde(default)]
+    pub created_at: u64,
+    /// Start of the current or last attempt.
+    #[serde(default)]
+    pub started_at: Option<u64>,
+    /// Completion timestamp.
+    #[serde(default)]
+    pub finished_at: Option<u64>,
+    /// Last recorded error.
+    #[serde(default)]
+    pub error: Option<String>,
+    /// Result payload for a successful job.
+    #[serde(default)]
+    pub result: Option<String>,
+}
+
+/// Request body for enqueuing a job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CreateJobRequest {
+    /// Caller-defined job kind.
+    pub kind: String,
+    /// Optional idempotency key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    /// Attempt budget.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_attempts: Option<u32>,
+}
+
+impl CreateJobRequest {
+    /// Build a job request with defaults for optional fields.
+    #[must_use]
+    pub fn new(kind: impl Into<String>) -> Self {
+        CreateJobRequest {
+            kind: kind.into(),
+            idempotency_key: None,
+            max_attempts: None,
+        }
+    }
+}
+
+/// Response from cancelling a job.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct JobCancelled {
+    /// Job id.
+    pub id: String,
+    /// Whether the job was cancelled.
+    pub cancelled: bool,
+}
+
+/// Request body for creating an API key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CreateKeyRequest {
+    /// Role to grant.
+    pub role: ApiRole,
+    /// Optional subset of the role's permissions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<ApiScope>>,
+    /// Human-readable label.
+    pub label: String,
+}
+
+impl CreateKeyRequest {
+    /// Build a key request with no explicit scopes.
+    #[must_use]
+    pub fn new(role: ApiRole, label: impl Into<String>) -> Self {
+        CreateKeyRequest {
+            role,
+            scopes: None,
+            label: label.into(),
+        }
+    }
+}
+
+/// Stored API-key metadata without secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ApiKeyRecord {
+    /// Public key identifier.
+    pub id: String,
+    /// Granted role.
+    pub role: ApiRole,
+    /// Optional permission scopes.
+    #[serde(default)]
+    pub scopes: Option<Vec<ApiScope>>,
+    /// Human label.
+    #[serde(default)]
+    pub label: String,
+    /// Whether the key is revoked.
+    #[serde(default)]
+    pub revoked: bool,
+}
+
+/// Response from creating an API key; the plaintext is shown once.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+pub struct CreatedApiKey {
+    /// Public key identifier.
+    pub id: String,
+    /// Granted role.
+    pub role: ApiRole,
+    /// Optional permission scopes.
+    #[serde(default)]
+    pub scopes: Option<Vec<ApiScope>>,
+    /// Human label.
+    pub label: String,
+    /// Plaintext key, shown only in this response.
+    pub plaintext: String,
+    /// Reminder note from the server.
+    #[serde(default)]
+    pub note: String,
+}
+
+impl std::fmt::Debug for CreatedApiKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CreatedApiKey")
+            .field("id", &self.id)
+            .field("role", &self.role)
+            .field("scopes", &self.scopes)
+            .field("label", &self.label)
+            .field("plaintext", &"[REDACTED]")
+            .field("note", &self.note)
+            .finish()
+    }
+}
+
+/// Response from revoking an API key.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ApiKeyRevoked {
+    /// Key id.
+    pub id: String,
+    /// Whether the key was revoked.
+    pub revoked: bool,
+}
+
+/// A webhook event name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebhookEvent {
+    /// A contract analysis completed successfully.
+    AnalysisCompleted,
+    /// A contract analysis failed.
+    AnalysisFailed,
+    /// A deployment was verified.
+    DeploymentVerified,
+}
+
+/// A stored webhook subscription without its signing secret.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct WebhookSubscription {
+    /// Subscription id.
+    pub id: String,
+    /// Delivery endpoint.
+    pub url: String,
+    /// Selected events.
+    #[serde(default)]
+    pub events: Vec<WebhookEvent>,
+    /// Whether deliveries are active.
+    #[serde(default)]
+    pub active: bool,
+}
+
+/// Request body for creating a webhook subscription.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CreateWebhookRequest {
+    /// HTTPS delivery endpoint.
+    pub url: String,
+    /// Selected event names.
+    pub events: Vec<WebhookEvent>,
+}
+
+/// Request body for updating a webhook subscription.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+pub struct UpdateWebhookRequest {
+    /// Replacement endpoint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Replacement event selection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub events: Option<Vec<WebhookEvent>>,
+    /// Whether deliveries are active.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active: Option<bool>,
+}
+
+/// Response from creating a webhook subscription; the secret is shown once.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+pub struct CreatedWebhook {
+    /// Subscription id.
+    pub id: String,
+    /// Delivery endpoint.
+    pub url: String,
+    /// Selected events.
+    #[serde(default)]
+    pub events: Vec<WebhookEvent>,
+    /// Whether deliveries are active.
+    #[serde(default)]
+    pub active: bool,
+    /// Signing secret, shown only in this response.
+    pub secret: String,
+}
+
+impl std::fmt::Debug for CreatedWebhook {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CreatedWebhook")
+            .field("id", &self.id)
+            .field("url", &self.url)
+            .field("events", &self.events)
+            .field("active", &self.active)
+            .field("secret", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Response from deleting a webhook subscription.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct WebhookDeleted {
+    /// Subscription id.
+    pub id: String,
+    /// Whether the subscription was deleted.
+    pub deleted: bool,
+}
+
+/// A structured audit event.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct AuditEvent {
+    /// Schema version.
+    #[serde(default)]
+    pub schema_version: String,
+    /// Unix timestamp in seconds.
+    #[serde(default)]
+    pub timestamp: u64,
+    /// Public API-key id of the actor, when authenticated.
+    #[serde(default)]
+    pub actor: Option<String>,
+    /// Stable action name.
+    pub action: String,
+    /// Targeted resource.
+    pub resource: String,
+    /// Outcome: `success`, `failure`, or `denied`.
+    pub outcome: String,
+    /// Correlated request id, when available.
+    #[serde(default)]
+    pub request_id: Option<String>,
+}
+
 /// A typed Observatory API client.
 #[derive(Debug)]
 pub struct Client {
@@ -268,6 +860,8 @@ pub struct Client {
     api_key: Option<String>,
     agent: ureq::Agent,
     max_response_bytes: usize,
+    retry: Option<RetryPolicy>,
+    clock: ClockHandle,
 }
 
 /// Builder for [`Client`].
@@ -277,6 +871,8 @@ pub struct ClientBuilder {
     api_key: Option<String>,
     timeout: Duration,
     max_response_bytes: usize,
+    retry: Option<RetryPolicy>,
+    clock: ClockHandle,
 }
 
 impl ClientBuilder {
@@ -298,6 +894,22 @@ impl ClientBuilder {
     #[must_use]
     pub fn max_response_bytes(mut self, limit: usize) -> Self {
         self.max_response_bytes = limit;
+        self
+    }
+
+    /// Enable bounded retries with the given policy.
+    ///
+    /// Retries are disabled unless this is called.
+    #[must_use]
+    pub fn retry(mut self, policy: RetryPolicy) -> Self {
+        self.retry = Some(policy);
+        self
+    }
+
+    /// Replace the clock used for retry delays (useful in tests).
+    #[must_use]
+    pub fn retry_clock(mut self, clock: Arc<dyn RetryClock>) -> Self {
+        self.clock = ClockHandle(clock);
         self
     }
 
@@ -332,6 +944,8 @@ impl ClientBuilder {
             api_key: self.api_key,
             agent: ureq::Agent::new_with_config(config),
             max_response_bytes: self.max_response_bytes,
+            retry: self.retry,
+            clock: self.clock,
         })
     }
 }
@@ -350,6 +964,8 @@ impl Client {
             api_key: None,
             timeout: DEFAULT_TIMEOUT,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            retry: None,
+            clock: ClockHandle(Arc::new(SystemRetryClock)),
         }
     }
 
@@ -440,6 +1056,157 @@ impl Client {
         )
     }
 
+    /// Query fixture-backed contract events.
+    ///
+    /// Errors map to [`ClientError::Api`], including 401, 403, and 429 (and
+    /// other documented API codes), or to transport/decode variants.
+    pub fn events(&self, request: &EventsRequest) -> Result<Vec<EventRecord>, ClientError> {
+        let body = serde_json::to_value(request).map_err(|error| {
+            ClientError::Decode(format!("cannot encode events request: {error}"))
+        })?;
+        self.send("events", "POST", "/api/v1/contracts/events", Some(&body))
+    }
+
+    /// Enqueue a background job.
+    ///
+    /// Errors map to [`ClientError::Api`] for 401, 403, 429, and validation
+    /// failures.
+    pub fn create_job(&self, request: &CreateJobRequest) -> Result<Job, ClientError> {
+        let body = serde_json::to_value(request)
+            .map_err(|error| ClientError::Decode(format!("cannot encode job request: {error}")))?;
+        self.send_mutating("job", "POST", "/api/v1/jobs", Some(&body))
+    }
+
+    /// List background jobs.
+    ///
+    /// Errors map to [`ClientError::Api`] for 401, 403, and 429.
+    pub fn list_jobs(
+        &self,
+        limit: Option<usize>,
+        cursor: Option<&str>,
+    ) -> Result<Page<Job>, ClientError> {
+        let path = format!("/api/v1/jobs{}", page_query(limit, cursor));
+        self.get("jobs", &path)
+    }
+
+    /// Fetch a single background job.
+    ///
+    /// Errors map to [`ClientError::Api`] for 401, 403, 404, and 429.
+    pub fn get_job(&self, id: &str) -> Result<Job, ClientError> {
+        let path = format!("/api/v1/jobs?id={}", encode_segment(id));
+        self.get("job", &path)
+    }
+
+    /// Cancel a queued job.
+    ///
+    /// Errors map to [`ClientError::Api`] for 401, 403, 429, and validation
+    /// failures.
+    pub fn cancel_job(&self, id: &str) -> Result<JobCancelled, ClientError> {
+        let body = serde_json::json!({ "id": id });
+        self.send_mutating("job_cancelled", "POST", "/api/v1/jobs/cancel", Some(&body))
+    }
+
+    /// Create an API key. The plaintext key is returned only in this response.
+    ///
+    /// Errors map to [`ClientError::Api`] for 401, 403, 429, and validation
+    /// failures.
+    pub fn create_key(&self, request: &CreateKeyRequest) -> Result<CreatedApiKey, ClientError> {
+        let body = serde_json::to_value(request)
+            .map_err(|error| ClientError::Decode(format!("cannot encode key request: {error}")))?;
+        self.send_mutating("api_key", "POST", "/api/v1/keys", Some(&body))
+    }
+
+    /// List API-key metadata.
+    ///
+    /// Errors map to [`ClientError::Api`] for 401, 403, and 429.
+    pub fn list_keys(
+        &self,
+        limit: Option<usize>,
+        cursor: Option<&str>,
+    ) -> Result<Page<ApiKeyRecord>, ClientError> {
+        let path = format!("/api/v1/keys{}", page_query(limit, cursor));
+        self.get("api_keys", &path)
+    }
+
+    /// Revoke an API key.
+    ///
+    /// Errors map to [`ClientError::Api`] for 401, 403, 404, and 429.
+    pub fn revoke_key(&self, id: &str) -> Result<ApiKeyRevoked, ClientError> {
+        let path = format!("/api/v1/keys/{}", encode_segment(id));
+        self.send_mutating("api_key_revoked", "DELETE", &path, None)
+    }
+
+    /// Register a webhook subscription. The signing secret is returned only in
+    /// this response.
+    ///
+    /// Errors map to [`ClientError::Api`] for 401, 403, 429, and validation
+    /// failures.
+    pub fn create_webhook(
+        &self,
+        request: &CreateWebhookRequest,
+    ) -> Result<CreatedWebhook, ClientError> {
+        let body = serde_json::to_value(request).map_err(|error| {
+            ClientError::Decode(format!("cannot encode webhook request: {error}"))
+        })?;
+        self.send_mutating("webhook", "POST", "/api/v1/webhooks", Some(&body))
+    }
+
+    /// List webhook subscriptions.
+    ///
+    /// Errors map to [`ClientError::Api`] for 401, 403, and 429.
+    pub fn list_webhooks(
+        &self,
+        limit: Option<usize>,
+        cursor: Option<&str>,
+    ) -> Result<Page<WebhookSubscription>, ClientError> {
+        let path = format!("/api/v1/webhooks{}", page_query(limit, cursor));
+        self.get("webhooks", &path)
+    }
+
+    /// Fetch a single webhook subscription.
+    ///
+    /// Errors map to [`ClientError::Api`] for 401, 403, 404, and 429.
+    pub fn get_webhook(&self, id: &str) -> Result<WebhookSubscription, ClientError> {
+        let path = format!("/api/v1/webhooks/{}", encode_segment(id));
+        self.get("webhook", &path)
+    }
+
+    /// Update a webhook subscription.
+    ///
+    /// Errors map to [`ClientError::Api`] for 401, 403, 404, 429, and
+    /// validation failures.
+    pub fn update_webhook(
+        &self,
+        id: &str,
+        request: &UpdateWebhookRequest,
+    ) -> Result<WebhookSubscription, ClientError> {
+        let body = serde_json::to_value(request).map_err(|error| {
+            ClientError::Decode(format!("cannot encode webhook update: {error}"))
+        })?;
+        let path = format!("/api/v1/webhooks/{}", encode_segment(id));
+        self.send_mutating("webhook", "PATCH", &path, Some(&body))
+    }
+
+    /// Delete a webhook subscription.
+    ///
+    /// Errors map to [`ClientError::Api`] for 401, 403, 404, and 429.
+    pub fn delete_webhook(&self, id: &str) -> Result<WebhookDeleted, ClientError> {
+        let path = format!("/api/v1/webhooks/{}", encode_segment(id));
+        self.send_mutating("webhook_deleted", "DELETE", &path, None)
+    }
+
+    /// List redacted audit events.
+    ///
+    /// Errors map to [`ClientError::Api`] for 401, 403, and 429.
+    pub fn audit_events(
+        &self,
+        limit: Option<usize>,
+        cursor: Option<&str>,
+    ) -> Result<Page<AuditEvent>, ClientError> {
+        let path = format!("/api/v1/audit/events{}", page_query(limit, cursor));
+        self.get("audit", &path)
+    }
+
     fn get<T: DeserializeOwned>(&self, kind: &str, path: &str) -> Result<T, ClientError> {
         self.send(kind, "GET", path, None)
     }
@@ -447,45 +1214,131 @@ impl Client {
     fn send<T: DeserializeOwned>(
         &self,
         kind: &str,
-        _method: &str,
+        method: &str,
         path: &str,
         body: Option<&Value>,
     ) -> Result<T, ClientError> {
+        self.send_with_retry(kind, method, path, body, true)
+    }
+
+    /// Send a request that mutates server state. It is only retried when the
+    /// configured policy explicitly allows non-idempotent retries.
+    fn send_mutating<T: DeserializeOwned>(
+        &self,
+        kind: &str,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<T, ClientError> {
+        self.send_with_retry(kind, method, path, body, false)
+    }
+
+    fn send_with_retry<T: DeserializeOwned>(
+        &self,
+        kind: &str,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        idempotent: bool,
+    ) -> Result<T, ClientError> {
         let url = format!("{}{path}", self.base_url);
-        let response = match body {
-            Some(value) => {
-                let body = serde_json::to_vec(value).map_err(|error| {
-                    ClientError::Decode(format!("cannot encode request body: {error}"))
-                })?;
-                self.authorize(self.agent.post(&url))
+        let encoded = match body {
+            Some(value) => Some(serde_json::to_vec(value).map_err(|error| {
+                ClientError::Decode(format!("cannot encode request body: {error}"))
+            })?),
+            None => None,
+        };
+        let policy = self
+            .retry
+            .as_ref()
+            .filter(|policy| idempotent || policy.retry_non_idempotent);
+        let max_attempts = policy.map_or(1, RetryPolicy::max_attempts);
+
+        let mut attempt = 1;
+        loop {
+            match self.attempt(kind, method, &url, encoded.as_deref()) {
+                Ok(value) => return Ok(value),
+                Err(failure) => {
+                    if let Some(policy) = policy {
+                        if attempt < max_attempts && policy.retries(&failure.error) {
+                            let delay = failure.retry_after.map_or_else(
+                                || policy.delay_for(attempt),
+                                |header| header.min(policy.max_delay),
+                            );
+                            self.clock.0.sleep(delay);
+                            attempt += 1;
+                            continue;
+                        }
+                    }
+                    return Err(failure.error);
+                }
+            }
+        }
+    }
+
+    fn attempt<T: DeserializeOwned>(
+        &self,
+        kind: &str,
+        method: &str,
+        url: &str,
+        encoded: Option<&[u8]>,
+    ) -> Result<T, AttemptFailure> {
+        let response = match method {
+            "GET" => self.authorize(self.agent.get(url)).call(),
+            "POST" => {
+                let body = encoded.unwrap_or(b"null");
+                self.authorize(self.agent.post(url))
                     .header("content-type", "application/json")
                     .send(body)
             }
-            None => self.authorize(self.agent.get(&url)).call(),
+            "PATCH" => {
+                let body = encoded.unwrap_or(b"null");
+                self.authorize(self.agent.patch(url))
+                    .header("content-type", "application/json")
+                    .send(body)
+            }
+            "DELETE" => self.authorize(self.agent.delete(url)).call(),
+            other => {
+                return Err(AttemptFailure::new(
+                    ClientError::Config(format!("unsupported HTTP method `{other}`")),
+                    None,
+                ))
+            }
         }
-        .map_err(|error| self.transport_error(&error))?;
+        .map_err(|error| AttemptFailure::new(self.transport_error(&error), None))?;
 
         let status = response.status().as_u16();
+        // Retry-After is only defined for delta-seconds here; malformed values
+        // fall back to the configured exponential backoff.
+        let retry_after = response
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .map(Duration::from_secs);
         let mut response = response;
         let bytes = response
             .body_mut()
             .with_config()
             .limit(self.max_response_bytes as u64)
             .read_to_vec()
-            .map_err(|error| self.transport_error(&error))?;
+            .map_err(|error| AttemptFailure::new(self.transport_error(&error), None))?;
 
         if !(200..300).contains(&status) {
-            return Err(api_error(status, &bytes));
+            return Err(AttemptFailure::new(api_error(status, &bytes), retry_after));
         }
 
         let envelope: Report<T> = serde_json::from_slice(&bytes).map_err(|error| {
-            ClientError::Decode(format!("invalid `{kind}` report envelope: {error}"))
+            AttemptFailure::new(
+                ClientError::Decode(format!("invalid `{kind}` report envelope: {error}")),
+                None,
+            )
         })?;
         if envelope.kind != kind {
-            return Err(ClientError::Decode(format!(
-                "expected kind `{kind}`, got `{}`",
-                envelope.kind
-            )));
+            return Err(AttemptFailure::new(
+                ClientError::Decode(format!("expected kind `{kind}`, got `{}`", envelope.kind)),
+                None,
+            ));
         }
         Ok(envelope.data)
     }
@@ -536,6 +1389,33 @@ fn api_error(status: u16, body: &[u8]) -> ClientError {
             rpc_code: None,
         },
     }
+}
+
+fn page_query(limit: Option<usize>, cursor: Option<&str>) -> String {
+    let mut parts = Vec::new();
+    if let Some(limit) = limit {
+        parts.push(format!("limit={limit}"));
+    }
+    if let Some(cursor) = cursor {
+        parts.push(format!("cursor={}", encode_segment(cursor)));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", parts.join("&"))
+    }
+}
+
+fn encode_segment(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 fn encode_wasm(wasm: &[u8]) -> Result<String, ClientError> {
@@ -589,5 +1469,123 @@ mod tests {
     fn base_url_drops_a_trailing_slash() {
         let client = Client::new("http://127.0.0.1:8080/").unwrap();
         assert_eq!(client.base_url(), "http://127.0.0.1:8080");
+    }
+
+    #[test]
+    fn models_accept_omitted_optional_fields() {
+        let event: EventRecord = serde_json::from_value(serde_json::json!({
+            "event_type": "contract",
+            "topics": [],
+            "topic_symbols": [],
+            "data": "null"
+        }))
+        .unwrap();
+        assert_eq!(event.contract_id, None);
+        assert_eq!(event.ledger, None);
+        assert!(event.raw_topics.is_empty());
+
+        let job: Job = serde_json::from_value(serde_json::json!({
+            "id": "job-1",
+            "kind": "analysis",
+            "state": "queued",
+            "attempts": 0,
+            "max_attempts": 3
+        }))
+        .unwrap();
+        assert_eq!(job.idempotency_key, None);
+        assert_eq!(job.started_at, None);
+
+        let key: ApiKeyRecord = serde_json::from_value(serde_json::json!({
+            "id": "key-1",
+            "role": "developer",
+            "label": "ci"
+        }))
+        .unwrap();
+        assert_eq!(key.scopes, None);
+        assert!(!key.revoked);
+
+        let subscription: WebhookSubscription = serde_json::from_value(serde_json::json!({
+            "id": "wh-1",
+            "url": "https://example.com/hook"
+        }))
+        .unwrap();
+        assert!(subscription.events.is_empty());
+        assert!(!subscription.active);
+
+        let audit: AuditEvent = serde_json::from_value(serde_json::json!({
+            "action": "analysis.run",
+            "resource": "/api/v1/contracts/inspect",
+            "outcome": "success"
+        }))
+        .unwrap();
+        assert_eq!(audit.actor, None);
+        assert_eq!(audit.request_id, None);
+    }
+
+    #[test]
+    fn retry_policy_validates_bounds_and_delays() {
+        assert!(matches!(
+            RetryPolicy::new(0, Duration::from_millis(1), Duration::from_millis(1)),
+            Err(ClientError::Config(_))
+        ));
+        assert!(matches!(
+            RetryPolicy::new(1, Duration::ZERO, Duration::from_millis(1)),
+            Err(ClientError::Config(_))
+        ));
+        assert!(matches!(
+            RetryPolicy::new(1, Duration::from_millis(10), Duration::from_millis(5)),
+            Err(ClientError::Config(_))
+        ));
+
+        let policy = RetryPolicy::new(4, Duration::from_millis(100), Duration::from_millis(250))
+            .unwrap()
+            .retryable_statuses([503, 429, 200, 429]);
+        assert_eq!(policy.statuses(), &[429, 503]);
+        assert_eq!(policy.delay_for(1), Duration::from_millis(100));
+        assert_eq!(policy.delay_for(2), Duration::from_millis(200));
+        assert_eq!(policy.delay_for(3), Duration::from_millis(250));
+        let only_429 = policy.clone().retryable_statuses([429, 200]);
+        assert!(!only_429.retries(&ClientError::Api {
+            status: 503,
+            code: ApiErrorCode::Internal,
+            message: "not retryable".to_string(),
+            rpc_kind: None,
+            rpc_code: None,
+        }));
+        let policy = policy.retryable_statuses([503, 429]);
+        assert!(policy.retries(&ClientError::Api {
+            status: 503,
+            code: ApiErrorCode::Internal,
+            message: "retryable".to_string(),
+            rpc_kind: None,
+            rpc_code: None,
+        }));
+        assert!(!policy.retries(&ClientError::Timeout));
+    }
+
+    #[test]
+    fn created_secrets_are_redacted_from_debug() {
+        let key = CreatedApiKey {
+            id: "key-1".to_string(),
+            role: ApiRole::Admin,
+            scopes: None,
+            label: "ci".to_string(),
+            plaintext: "sco_secret_value".to_string(),
+            note: "shown once".to_string(),
+        };
+        let debug = format!("{key:?}");
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains("sco_secret_value"));
+
+        let webhook = CreatedWebhook {
+            id: "wh-1".to_string(),
+            url: "https://example.com/hook".to_string(),
+            events: vec![WebhookEvent::AnalysisCompleted],
+            active: true,
+            secret: "whsec_secret_value".to_string(),
+        };
+        let debug = format!("{webhook:?}");
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains("whsec_secret_value"));
     }
 }

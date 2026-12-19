@@ -623,7 +623,9 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
             if let Some(section) = section {
                 payload["section"] = section;
             }
-            emit(format, cli.compact, "inspect", &payload, || print_inspect(&payload))?;
+            emit(format, cli.compact, "inspect", &payload, || {
+                print_inspect(&payload)
+            })?;
             Ok(ObservatoryExit::Success)
         }
         Command::Spec {
@@ -659,11 +661,15 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
                 if empty {
                     return Err(ObservatoryError::invalid(format!("no type named `{name}`")));
                 }
-                emit(format, cli.compact, "spec.type", &payload, || print_type(&spec, name))?;
+                emit(format, cli.compact, "spec.type", &payload, || {
+                    print_type(&spec, name)
+                })?;
                 return Ok(ObservatoryExit::Success);
             }
             let payload = serde_json::json!({ "spec": &spec, "summary": &summary });
-            emit(format, cli.compact, "spec", &payload, || print_spec(&spec, &summary))?;
+            emit(format, cli.compact, "spec", &payload, || {
+                print_spec(&spec, &summary)
+            })?;
             Ok(ObservatoryExit::Success)
         }
         Command::Events {
@@ -705,7 +711,9 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
                 "returned": filtered.len(),
                 "events": filtered,
             });
-            emit(format, cli.compact, "events", &payload, || print_events(&payload))?;
+            emit(format, cli.compact, "events", &payload, || {
+                print_events(&payload)
+            })?;
             Ok(ObservatoryExit::Success)
         }
         Command::Diff { old, new, markdown } => {
@@ -742,7 +750,9 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
             let old_interface = load_interface(old)?;
             let new_interface = load_interface(new)?;
             let assessment = assess(&old_interface, &new_interface, policy);
-            emit(format, cli.compact, "compat", &assessment, || print_compat(&assessment))?;
+            emit(format, cli.compact, "compat", &assessment, || {
+                print_compat(&assessment)
+            })?;
             Ok(match assessment.status {
                 CompatibilityStatus::Incompatible => ObservatoryExit::Incompatible,
                 _ => ObservatoryExit::Success,
@@ -785,7 +795,9 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
                 let _ = Endpoint::parse(url)?;
             }
             let info = observatory_deployment::inspect(&client, contract)?;
-            emit(format, cli.compact, "deployment", &info, || print_deployment(&info))?;
+            emit(format, cli.compact, "deployment", &info, || {
+                print_deployment(&info)
+            })?;
             Ok(ObservatoryExit::Success)
         }
         Command::Deployment(DeploymentCommand::Compare {
@@ -811,9 +823,13 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
                 right_fixture.as_deref(),
             )?;
             let comparison = observatory_deployment::compare_networks(left, right);
-            emit(format, cli.compact, "deployment.compare", &comparison, || {
-                print_network_comparison(&comparison)
-            })?;
+            emit(
+                format,
+                cli.compact,
+                "deployment.compare",
+                &comparison,
+                || print_network_comparison(&comparison),
+            )?;
             Ok(ObservatoryExit::Success)
         }
         Command::Verify(VerifyCommand::Artifact {
@@ -828,7 +844,9 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
             let network = resolve_network(&project, network);
             let result =
                 observatory_verify::verify_local_vs_deployed(&bytes, &client, contract, &network)?;
-            emit(format, cli.compact, "verify", &result, || print_verification(&result))?;
+            emit(format, cli.compact, "verify", &result, || {
+                print_verification(&result)
+            })?;
             Ok(verification_exit(result.status, &failures))
         }
         Command::Verify(VerifyCommand::Interface {
@@ -904,7 +922,9 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
                 )?);
             }
             let batch = observatory_verify::BatchVerification::from_results(results);
-            emit(format, cli.compact, "verify.batch", &batch, || print_batch(&batch))?;
+            emit(format, cli.compact, "verify.batch", &batch, || {
+                print_batch(&batch)
+            })?;
             Ok(verification_exit(batch.status(), &failures))
         }
         Command::Repro {
@@ -983,6 +1003,8 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
                 webhook_store_path: project
                     .webhook_store_path()
                     .map(std::path::Path::to_path_buf),
+                trusted_proxies: project.trusted_proxies(),
+                security_headers: project.security_headers(),
             };
             let webhooks = match &config.webhook_store_path {
                 Some(path) => observatory_platform::WebhookStore::open(path)?,
@@ -1020,7 +1042,7 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
         }
         Command::Config(ConfigCommand::Show) => {
             let resolved = project.resolved(cli.profile.as_deref(), config_path.as_deref())?;
-            emit(format, "config.show", &resolved, || {
+            emit(format, cli.compact, "config.show", &resolved, || {
                 print_config(&resolved);
             })?;
             Ok(ObservatoryExit::Success)
@@ -1372,6 +1394,18 @@ fn print_config(config: &observatory_platform::ResolvedConfig) {
     println!(
         "api.cors.allowed_headers: {}",
         config.api.cors.allowed_headers.join(", ")
+    );
+    if config.api.trusted_proxies.is_empty() {
+        println!("api.trusted_proxies: <none>");
+    } else {
+        println!(
+            "api.trusted_proxies: {}",
+            config.api.trusted_proxies.join(", ")
+        );
+    }
+    println!(
+        "api.security_headers.enabled: {}",
+        config.api.security_headers.enabled
     );
     println!("ci.fail_on: {}", config.ci.fail_on.join(", "));
     match &config.audit.enabled {

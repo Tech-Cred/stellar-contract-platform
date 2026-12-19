@@ -7,10 +7,12 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+use observatory_platform::IpCidr;
 
 use super::api::Api;
 
@@ -28,6 +30,60 @@ pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default maximum number of concurrent connections.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
+/// Maximum accepted `X-Forwarded-For` header length in bytes.
+pub const MAX_FORWARDED_HEADER_BYTES: usize = 1024;
+/// Maximum number of entries accepted in one `X-Forwarded-For` chain.
+pub const MAX_FORWARDED_HOPS: usize = 8;
+
+/// Resolve the client address used for diagnostics and rate-limit keys.
+///
+/// Forwarded headers are honoured only when `peer` is in `trusted`. The
+/// `X-Forwarded-For` chain is parsed strictly as bare IP addresses, walked from
+/// the right (closest to the server) while entries are trusted proxies, and the
+/// first untrusted address is returned. Malformed, empty, or oversized values,
+/// and chains longer than [`MAX_FORWARDED_HOPS`], fall back to `peer`.
+#[must_use]
+pub fn resolve_client_ip(
+    peer: IpAddr,
+    headers: &BTreeMap<String, String>,
+    trusted: &[IpCidr],
+) -> IpAddr {
+    if trusted.is_empty() || !is_trusted(peer, trusted) {
+        return peer;
+    }
+    let Some(value) = headers.get("x-forwarded-for") else {
+        return peer;
+    };
+    if value.is_empty() || value.len() > MAX_FORWARDED_HEADER_BYTES {
+        return peer;
+    }
+    let mut chain = Vec::new();
+    for entry in value.split(',') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            return peer;
+        }
+        let Ok(ip) = trimmed.parse::<IpAddr>() else {
+            return peer;
+        };
+        chain.push(ip);
+        if chain.len() > MAX_FORWARDED_HOPS {
+            return peer;
+        }
+    }
+    let mut current = peer;
+    for candidate in chain.iter().rev() {
+        if !is_trusted(current, trusted) {
+            return current;
+        }
+        current = *candidate;
+    }
+    current
+}
+
+fn is_trusted(ip: IpAddr, trusted: &[IpCidr]) -> bool {
+    trusted.iter().any(|cidr| cidr.contains(ip))
+}
 
 /// Bounds that protect the adapter from slow, oversized, or abusive clients.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,6 +314,9 @@ pub fn serve(listener: TcpListener, api: Arc<Api>) {
 /// Serve requests with explicit limits.
 pub fn serve_with_limits(listener: TcpListener, api: Arc<Api>, limits: HttpLimits) {
     let active = Arc::new(AtomicUsize::new(0));
+    // Invalid entries fail closed: no proxy is trusted unless the whole list
+    // parses.
+    let trusted = Arc::new(api.config().trusted_proxies.prefixes().unwrap_or_default());
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
         if active.load(Ordering::SeqCst) >= limits.max_connections {
@@ -269,15 +328,17 @@ pub fn serve_with_limits(listener: TcpListener, api: Arc<Api>, limits: HttpLimit
         active.fetch_add(1, Ordering::SeqCst);
         let api = Arc::clone(&api);
         let active = Arc::clone(&active);
+        let trusted = Arc::clone(&trusted);
         std::thread::spawn(move || {
             let _ = stream.set_read_timeout(Some(limits.read_timeout));
             let _ = stream.set_write_timeout(Some(limits.write_timeout));
-            let client_id = stream
-                .peer_addr()
-                .map(|addr| addr.ip().to_string())
-                .unwrap_or_else(|_| "unknown".to_string());
+            let peer = stream.peer_addr().ok().map(|addr| addr.ip());
             let now = now_secs();
             if let Ok(Some(request)) = read_request_with_limits(&mut stream, &limits) {
+                let client_id = match peer {
+                    Some(peer) => resolve_client_ip(peer, &request.headers, &trusted).to_string(),
+                    None => "unknown".to_string(),
+                };
                 let response = api.handle(&request, &client_id, now);
                 let _ = stream.write_all(&response.to_bytes());
                 let _ = stream.flush();
@@ -401,6 +462,100 @@ mod tests {
         let error = read_request_with_limits(&mut server, &limits).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("too many headers"));
+    }
+
+    fn headers(value: Option<&str>) -> BTreeMap<String, String> {
+        let mut map = BTreeMap::new();
+        if let Some(value) = value {
+            map.insert("x-forwarded-for".to_string(), value.to_string());
+        }
+        map
+    }
+
+    fn trusted(cidrs: &[&str]) -> Vec<IpCidr> {
+        cidrs
+            .iter()
+            .map(|cidr| IpCidr::parse(cidr).expect("valid cidr"))
+            .collect()
+    }
+
+    #[test]
+    fn forwarded_header_is_ignored_without_trusted_proxies_or_from_untrusted_peer() {
+        let peer = "203.0.113.9".parse().unwrap();
+        let map = headers(Some("198.51.100.4"));
+        assert_eq!(resolve_client_ip(peer, &map, &[]), peer);
+        assert_eq!(
+            resolve_client_ip(peer, &map, &trusted(&["10.0.0.0/8"])),
+            peer
+        );
+    }
+
+    #[test]
+    fn forwarded_chain_resolves_client_through_trusted_proxies() {
+        let trusted_proxies = trusted(&["10.0.0.0/8", "127.0.0.1/32", "::1/128"]);
+        let peer = "127.0.0.1".parse().unwrap();
+        assert_eq!(
+            resolve_client_ip(peer, &headers(Some("198.51.100.7")), &trusted_proxies),
+            "198.51.100.7".parse::<IpAddr>().unwrap()
+        );
+        // Rightmost entry is appended by the trusted peer; the untrusted proxy
+        // before it is the trustworthy client address, not the spoofable left.
+        assert_eq!(
+            resolve_client_ip(
+                peer,
+                &headers(Some("192.0.2.1, 203.0.113.5, 10.1.2.3")),
+                &trusted_proxies
+            ),
+            "203.0.113.5".parse::<IpAddr>().unwrap()
+        );
+        // Multiple trusted hops resolve the leftmost entry.
+        assert_eq!(
+            resolve_client_ip(
+                peer,
+                &headers(Some("198.51.100.8, 10.1.2.3")),
+                &trusted_proxies
+            ),
+            "198.51.100.8".parse::<IpAddr>().unwrap()
+        );
+        // IPv6 peers and entries.
+        let peer_v6 = "::1".parse().unwrap();
+        assert_eq!(
+            resolve_client_ip(
+                peer_v6,
+                &headers(Some("2001:db8::1, 10.0.0.2")),
+                &trusted_proxies
+            ),
+            "2001:db8::1".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn malformed_or_oversized_forwarded_chains_fall_back_to_peer() {
+        let trusted_proxies = trusted(&["10.0.0.0/8"]);
+        let peer: IpAddr = "10.0.0.1".parse().unwrap();
+        for value in [
+            "not-an-ip",
+            "198.51.100.4, bad",
+            "198.51.100.4,",
+            "198.51.100.4:443",
+            "[2001:db8::1]",
+            "198.51.100.4, 10.0.0.2, 10.0.0.3, 10.0.0.4, 10.0.0.5, 10.0.0.6, 10.0.0.7, 10.0.0.8, 10.0.0.9",
+        ] {
+            assert_eq!(
+                resolve_client_ip(peer, &headers(Some(value)), &trusted_proxies),
+                peer,
+                "expected fallback for `{value}`"
+            );
+        }
+        let oversized = "1".repeat(MAX_FORWARDED_HEADER_BYTES + 1);
+        assert_eq!(
+            resolve_client_ip(peer, &headers(Some(&oversized)), &trusted_proxies),
+            peer
+        );
+        assert_eq!(
+            resolve_client_ip(peer, &headers(None), &trusted_proxies),
+            peer
+        );
     }
 
     #[test]

@@ -35,7 +35,30 @@ fn main() -> Result<(), ClientError> {
 ```
 
 Methods: `health`, `readiness`, `version`, `inspect`, `spec`, `diff`,
-`compatibility`, `fingerprint`, and `security`.
+`compatibility`, `fingerprint`, `security`, `events`, `create_job`, `list_jobs`,
+`get_job`, `cancel_job`, `create_key`, `list_keys`, `revoke_key`,
+`create_webhook`, `list_webhooks`, `get_webhook`, `update_webhook`,
+`delete_webhook`, and `audit_events`.
+
+- **New endpoints**: request and response models mirror the API DTOs
+  (`EventsRequest`, `CreateJobRequest`, `CreateKeyRequest`,
+  `CreateWebhookRequest`, `UpdateWebhookRequest`, `Page`, `Job`,
+  `ApiKeyRecord`, `WebhookSubscription`, `AuditEvent`, and so on). Optional
+  response fields use serde defaults.
+- **Secrets**: `CreatedApiKey::plaintext` and `CreatedWebhook::secret` are only
+  present in create responses and are rendered as `[REDACTED]` by `Debug`.
+- **Endpoint errors**: every method maps 401, 403, 404 (where the resource can
+  be missing), and 429 to `ClientError::Api` with the typed status and
+  `ApiErrorCode`.
+- **Retries**: opt-in via `.retry(RetryPolicy::default())`. Only idempotent
+  requests (reads and side-effect-free analysis calls) are retried unless
+  `RetryPolicy::retry_non_idempotent(true)` is set. Transport failures and
+  retryable statuses (`408`, `429`, `500`, `502`, `503`, `504` by default)
+  are attempted up to `max_attempts`; delays grow exponentially from
+  `base_delay` and are capped at `max_delay`. A numeric `Retry-After` header
+  overrides the delay for that retry, still capped at `max_delay`. The final
+  typed error is returned after exhaustion. `.retry_clock` injects a clock for
+  deterministic tests.
 
 - **Authentication**: `.api_key(key)` sends `X-API-Key`. The key is never
   logged.

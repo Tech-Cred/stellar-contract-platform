@@ -1,6 +1,7 @@
 //! Platform configuration with strict validation.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::path::PathBuf;
 
 use observatory_core::{Network, ObservatoryError, Result};
@@ -33,6 +34,13 @@ pub struct PlatformConfig {
     /// the in-memory store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook_store_path: Option<PathBuf>,
+    /// Reverse proxies whose forwarding headers are trusted. Empty disables
+    /// forwarded-header handling.
+    #[serde(default)]
+    pub trusted_proxies: TrustedProxyConfig,
+    /// Response security headers sent on every API response.
+    #[serde(default)]
+    pub security_headers: SecurityHeadersConfig,
 }
 
 fn default_true() -> bool {
@@ -47,6 +55,236 @@ impl Default for PlatformConfig {
             route_limits: BTreeMap::new(),
             cors: CorsConfig::default(),
             webhook_store_path: None,
+            trusted_proxies: TrustedProxyConfig::default(),
+            security_headers: SecurityHeadersConfig::default(),
+        }
+    }
+}
+
+/// Default defensive response headers sent on every API response.
+pub const DEFAULT_SECURITY_HEADERS: &[(&str, &str)] = &[
+    ("X-Content-Type-Options", "nosniff"),
+    ("Referrer-Policy", "no-referrer"),
+    ("Cache-Control", "no-store"),
+];
+
+/// Header names accepted in [`SecurityHeadersConfig::headers`] and
+/// [`SecurityHeadersConfig::disabled`].
+pub const ALLOWED_SECURITY_HEADER_NAMES: &[&str] = &[
+    "X-Content-Type-Options",
+    "Referrer-Policy",
+    "Cache-Control",
+    "X-Frame-Options",
+    "Content-Security-Policy",
+    "Permissions-Policy",
+    "Strict-Transport-Security",
+    "Cross-Origin-Opener-Policy",
+    "Cross-Origin-Resource-Policy",
+];
+
+/// Configuration for defensive API response headers.
+///
+/// Defaults are enabled. `disabled` omits named default headers, and `headers`
+/// adds or overrides headers from the small set of allowed defensive names.
+/// Configured values must not contain control characters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecurityHeadersConfig {
+    /// Send the default security headers. Defaults to true.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Additional or overriding headers, keyed by header name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// Default header names to omit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled: Vec<String>,
+}
+
+impl Default for SecurityHeadersConfig {
+    fn default() -> Self {
+        SecurityHeadersConfig {
+            enabled: true,
+            headers: BTreeMap::new(),
+            disabled: Vec::new(),
+        }
+    }
+}
+
+/// Return the canonical allowed spelling of a configured header name.
+#[must_use]
+pub fn canonical_security_header_name(name: &str) -> Option<&'static str> {
+    ALLOWED_SECURITY_HEADER_NAMES
+        .iter()
+        .copied()
+        .find(|allowed| allowed.eq_ignore_ascii_case(name.trim()))
+}
+
+/// Whether a configured header value contains no control characters.
+#[must_use]
+pub fn is_valid_security_header_value(value: &str) -> bool {
+    !value.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
+}
+
+impl SecurityHeadersConfig {
+    /// Reject unknown header names and values containing control characters.
+    pub fn validate(&self) -> Result<()> {
+        for name in &self.disabled {
+            if canonical_security_header_name(name).is_none() {
+                return Err(ObservatoryError::invalid(format!(
+                    "security header `{name}` is not in the allowed header set"
+                )));
+            }
+        }
+        for (name, value) in &self.headers {
+            if canonical_security_header_name(name).is_none() {
+                return Err(ObservatoryError::invalid(format!(
+                    "security header `{name}` is not in the allowed header set"
+                )));
+            }
+            if !is_valid_security_header_value(value) {
+                return Err(ObservatoryError::invalid(format!(
+                    "security header `{name}` value must not contain control characters"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The effective headers in emission order, with no duplicate names.
+    ///
+    /// Returns nothing when disabled. Defaults are applied first, disabled
+    /// defaults are skipped, and explicit `headers` override values or add
+    /// headers before any duplicates are collapsed.
+    #[must_use]
+    pub fn effective_headers(&self) -> Vec<(String, String)> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        let disabled: Vec<&str> = self
+            .disabled
+            .iter()
+            .filter_map(|name| canonical_security_header_name(name))
+            .collect();
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut set = |name: &str, value: &str| {
+            if let Some(existing) = out
+                .iter_mut()
+                .find(|(existing, _)| existing.eq_ignore_ascii_case(name))
+            {
+                existing.1 = value.to_string();
+            } else {
+                out.push((name.to_string(), value.to_string()));
+            }
+        };
+        for (name, value) in DEFAULT_SECURITY_HEADERS {
+            if !disabled.contains(name) {
+                set(name, value);
+            }
+        }
+        for (name, value) in &self.headers {
+            if let Some(canonical) = canonical_security_header_name(name) {
+                if is_valid_security_header_value(value) {
+                    set(canonical, value);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Trusted reverse-proxy addresses for `X-Forwarded-For` handling.
+///
+/// Empty by default, which makes the API ignore forwarding headers and use the
+/// socket peer address. Entries are IP addresses or CIDR ranges; invalid
+/// entries are rejected when configuration is loaded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct TrustedProxyConfig {
+    /// Trusted proxy IP addresses or CIDR ranges (IPv4 or IPv6).
+    #[serde(default)]
+    pub cidrs: Vec<String>,
+}
+
+impl TrustedProxyConfig {
+    /// Reject any entry that is not a valid IP address or CIDR range.
+    pub fn validate(&self) -> Result<()> {
+        for cidr in &self.cidrs {
+            if IpCidr::parse(cidr).is_none() {
+                return Err(ObservatoryError::invalid(format!(
+                    "invalid trusted proxy CIDR `{cidr}`; expected an IP address or CIDR range"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Parse every configured range. Returns `None` if any entry is invalid,
+    /// so callers can fail closed instead of partially trusting the list.
+    #[must_use]
+    pub fn prefixes(&self) -> Option<Vec<IpCidr>> {
+        self.cidrs.iter().map(|cidr| IpCidr::parse(cidr)).collect()
+    }
+
+    /// Whether no trusted proxies are configured.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.cidrs.is_empty()
+    }
+}
+
+/// A parsed IPv4 or IPv6 address with a prefix length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IpCidr {
+    addr: IpAddr,
+    prefix: u8,
+}
+
+impl IpCidr {
+    /// Parse a bare IP address (treated as a single-host range) or CIDR range.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        if value.is_empty() {
+            return None;
+        }
+        let (address, prefix) = match value.split_once('/') {
+            Some((address, prefix)) => (address, Some(prefix)),
+            None => (value, None),
+        };
+        let addr: IpAddr = address.parse().ok()?;
+        let max_prefix = if addr.is_ipv4() { 32 } else { 128 };
+        let prefix = match prefix {
+            Some(prefix) => prefix.parse::<u8>().ok()?,
+            None => max_prefix,
+        };
+        if prefix > max_prefix {
+            return None;
+        }
+        Some(IpCidr { addr, prefix })
+    }
+
+    /// Whether `ip` falls in this range.
+    #[must_use]
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self.addr, ip) {
+            (IpAddr::V4(network), IpAddr::V4(candidate)) => {
+                let mask = if self.prefix == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - u32::from(self.prefix))
+                };
+                (u32::from(network) & mask) == (u32::from(candidate) & mask)
+            }
+            (IpAddr::V6(network), IpAddr::V6(candidate)) => {
+                let mask = if self.prefix == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - u32::from(self.prefix))
+                };
+                (u128::from(network) & mask) == (u128::from(candidate) & mask)
+            }
+            _ => false,
         }
     }
 }
@@ -169,9 +407,12 @@ impl CorsConfig {
 impl PlatformConfig {
     /// Parse configuration from a JSON value, rejecting unknown fields.
     pub fn from_json(value: &Value) -> Result<Self> {
-        serde_json::from_value(value.clone()).map_err(|error| {
+        let config: Self = serde_json::from_value(value.clone()).map_err(|error| {
             ObservatoryError::invalid(format!("invalid platform configuration: {error}"))
-        })
+        })?;
+        config.trusted_proxies.validate()?;
+        config.security_headers.validate()?;
+        Ok(config)
     }
 
     /// The effective limit for path.
@@ -322,6 +563,104 @@ mod tests {
             let error = crate::ProjectConfig::parse(yaml, crate::ConfigFormat::Yaml).unwrap_err();
             assert!(matches!(error, ObservatoryError::InvalidInput(_)), "{yaml}");
         }
+    }
+
+    #[test]
+    fn parses_and_validates_trusted_proxies() {
+        let config = PlatformConfig::from_json(&json!({
+            "trusted_proxies": { "cidrs": ["127.0.0.1/32", "10.0.0.0/8", "::1/128"] }
+        }))
+        .unwrap();
+        assert!(!config.trusted_proxies.is_empty());
+        let prefixes = config.trusted_proxies.prefixes().unwrap();
+        assert!(prefixes
+            .iter()
+            .any(|cidr| cidr.contains("10.1.2.3".parse().unwrap())));
+        assert!(!prefixes
+            .iter()
+            .any(|cidr| cidr.contains("192.168.1.1".parse().unwrap())));
+        assert!(prefixes
+            .iter()
+            .any(|cidr| cidr.contains("::1".parse().unwrap())));
+        assert!(!prefixes
+            .iter()
+            .any(|cidr| cidr.contains("2001:db8::1".parse().unwrap())));
+
+        for invalid in ["not-an-ip", "10.0.0.0/33", "::1/129", "10.0.0.0/-1"] {
+            let error = PlatformConfig::from_json(&json!({
+                "trusted_proxies": { "cidrs": [invalid] }
+            }))
+            .unwrap_err();
+            assert!(
+                matches!(error, ObservatoryError::InvalidInput(_)),
+                "{invalid}"
+            );
+        }
+        assert!(PlatformConfig::default().trusted_proxies.is_empty());
+    }
+
+    #[test]
+    fn security_headers_default_enable_and_validate() {
+        let config = PlatformConfig::default();
+        let headers = config.security_headers.effective_headers();
+        assert_eq!(
+            headers,
+            vec![
+                ("X-Content-Type-Options".to_string(), "nosniff".to_string()),
+                ("Referrer-Policy".to_string(), "no-referrer".to_string()),
+                ("Cache-Control".to_string(), "no-store".to_string()),
+            ]
+        );
+
+        let config = PlatformConfig::from_json(&json!({
+            "security_headers": {
+                "disabled": ["Referrer-Policy"],
+                "headers": {
+                    "cache-control": "private, max-age=60",
+                    "X-Frame-Options": "DENY"
+                }
+            }
+        }))
+        .unwrap();
+        let headers = config.security_headers.effective_headers();
+        assert!(headers
+            .iter()
+            .any(|(name, value)| name == "Cache-Control" && value == "private, max-age=60"));
+        assert!(headers
+            .iter()
+            .any(|(name, value)| name == "X-Frame-Options" && value == "DENY"));
+        assert!(!headers.iter().any(|(name, _)| name == "Referrer-Policy"));
+        assert_eq!(
+            headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("Cache-Control"))
+                .count(),
+            1
+        );
+
+        for value in ["bad\r\nInjected: yes", "bad\nvalue", "bad\u{7f}"] {
+            let error = PlatformConfig::from_json(&json!({
+                "security_headers": { "headers": { "X-Frame-Options": value } }
+            }))
+            .unwrap_err();
+            assert!(
+                matches!(error, ObservatoryError::InvalidInput(_)),
+                "{value:?}"
+            );
+        }
+        for name in ["Set-Cookie", "X-Custom", "Transfer-Encoding"] {
+            let error = PlatformConfig::from_json(&json!({
+                "security_headers": { "headers": { name: "value" } }
+            }))
+            .unwrap_err();
+            assert!(matches!(error, ObservatoryError::InvalidInput(_)), "{name}");
+        }
+
+        let config = PlatformConfig::from_json(&json!({
+            "security_headers": { "enabled": false }
+        }))
+        .unwrap();
+        assert!(config.security_headers.effective_headers().is_empty());
     }
 
     #[test]

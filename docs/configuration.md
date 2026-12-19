@@ -56,6 +56,17 @@ api:
       - https://app.example.com
     allowed_methods: [GET, POST, PATCH, DELETE]
     allowed_headers: [content-type, authorization, x-api-key]
+  trusted_proxies:
+    cidrs:
+      - 127.0.0.1/32
+      - 10.0.0.0/8
+      - "::1/128"
+  security_headers:
+    enabled: true            # default: true
+    disabled: []             # default header names to omit
+    headers:
+      X-Frame-Options: DENY
+      Cache-Control: "private, max-age=60"
 
 audit:
   enabled:                # default: all non-experimental rules
@@ -108,6 +119,8 @@ window_secs = 60
 | `api.rate_limit` | Default rate limit for `api serve`. |
 | `api.route_limits` | Per-route rate-limit overrides, keyed by exact request path. Unlisted routes use `api.rate_limit`. |
 | `api.cors` | Cross-origin allow-list for `api serve`; empty denies all origins. |
+| `api.trusted_proxies.cidrs` | IP addresses or CIDR ranges of reverse proxies whose `X-Forwarded-For` header is trusted. Empty by default: forwarding headers are ignored and the socket peer address is used. Only used for diagnostics and rate-limit keys, never authorization. |
+| `api.security_headers` | Defensive response headers. Defaults are enabled: `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`. `enabled: false` disables all of them, `disabled` omits named defaults, and `headers` adds or overrides headers from the allowed defensive set (`X-Content-Type-Options`, `Referrer-Policy`, `Cache-Control`, `X-Frame-Options`, `Content-Security-Policy`, `Permissions-Policy`, `Strict-Transport-Security`, `Cross-Origin-Opener-Policy`, `Cross-Origin-Resource-Policy`). |
 | `audit.enabled` | Rule allow-list for `inspect --security`; defaults to every non-experimental rule. |
 | `audit.severity` | Per-rule `WARN`/`ERROR` overrides for `inspect --security`. |
 | `rpc.endpoint` | Default endpoint for `deployment inspect` when neither `--rpc-url` nor a profile overrides it. Validated and recorded; live transport is future work. |
@@ -140,6 +153,19 @@ Everything is validated while the file is parsed, before any command runs.
 - An unknown `audit.enabled` or `audit.severity` rule id is an error.
 - A `ci.fail_on` status other than `MISMATCH`, `INSUFFICIENT_DATA`, or `ERROR`
   is an error; `MATCH` is rejected.
+- Each `api.trusted_proxies.cidrs` entry must be an IPv4/IPv6 address or CIDR
+  range with a valid prefix length; a bare address is treated as a single host.
+- Forwarded client addresses come only from `X-Forwarded-For`, parsed strictly
+  as comma-separated bare IP addresses (no ports or bracketed IPv6) with at most
+  8 entries and 1024 bytes. The chain is walked from the right while entries
+  are trusted proxies, and the first untrusted address is used. Malformed,
+  oversized, or overly long chains fall back to the peer address.
+- `api.security_headers.headers` and `api.security_headers.disabled` accept only
+  the allowed header names listed above (case-insensitive). Values containing
+  newline or any other control character are rejected. Header names are
+  emitted once each: configured values override defaults, and existing CORS
+  headers are preserved without duplication. Security headers apply to every
+  API response, including errors and CORS preflight (`OPTIONS`) responses.
 - An unsupported file extension is an unsupported-feature error (exit code `5`).
 
 `analysis.compatibility.policy` accepts only the `strict` and `lenient` presets.
