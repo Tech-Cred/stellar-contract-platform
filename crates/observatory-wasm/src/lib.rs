@@ -479,6 +479,57 @@ pub fn artifact_fingerprint(bytes: &[u8]) -> String {
     sha256_hex(bytes)
 }
 
+/// Compute an artifact fingerprint while excluding named custom sections.
+///
+/// The framing includes every retained byte in module order and a length
+/// prefix for each retained range, making the result deterministic without
+/// rewriting or mutating the WASM module.
+pub fn artifact_fingerprint_ignoring_custom_sections(
+    bytes: &[u8],
+    ignored: &[String],
+) -> Result<String> {
+    if ignored.len() > 64 {
+        return Err(ObservatoryError::invalid(
+            "at most 64 custom sections may be ignored",
+        ));
+    }
+    let mut ignored_names = std::collections::BTreeSet::new();
+    for name in ignored {
+        if name.is_empty() || name.len() > 256 || !ignored_names.insert(name.as_str()) {
+            return Err(ObservatoryError::invalid(format!(
+                "invalid or duplicate custom section name `{name}`"
+            )));
+        }
+    }
+    let mut ranges = Vec::new();
+    for payload in Parser::new(0).parse_all(bytes) {
+        let payload = payload.map_err(|error| ObservatoryError::wasm(error.to_string()))?;
+        if let Payload::CustomSection(section) = payload {
+            if ignored_names.contains(section.name()) {
+                let range = section.range();
+                ranges.push(range.start as usize..range.end as usize);
+            }
+        }
+    }
+    ranges.sort_unstable_by_key(|range| range.start);
+    let mut hasher = Sha256::new();
+    let mut cursor = 0usize;
+    for range in ranges {
+        if range.start > cursor {
+            let bytes = &bytes[cursor..range.start];
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        }
+        cursor = cursor.max(range.end);
+    }
+    if cursor < bytes.len() {
+        let bytes = &bytes[cursor..];
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
 /// Compute the artifact fingerprint by streaming the file in bounded chunks.
 ///
 /// Unlike [`artifact_fingerprint`], this never holds the whole artifact in

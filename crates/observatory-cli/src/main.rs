@@ -144,10 +144,20 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         policy_file: Option<PathBuf>,
     },
+    /// Compare strict and lenient compatibility verdicts by change kind.
+    Matrix {
+        /// Baseline contract WASM or canonical interface JSON.
+        old: PathBuf,
+        /// Updated contract WASM or canonical interface JSON.
+        new: PathBuf,
+    },
     /// Compute deterministic fingerprints for a contract artifact.
     Fingerprint {
         /// Path to a `.wasm` file, or `-` to read from stdin.
         wasm: PathBuf,
+        /// Exclude a named custom section from the artifact fingerprint.
+        #[arg(long = "ignore-custom-section", value_name = "NAME")]
+        ignore_custom_section: Vec<String>,
     },
     /// Inspect a deployed contract using a mocked RPC fixture.
     #[command(subcommand)]
@@ -450,6 +460,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::Events { .. } => "events",
         Command::Diff { .. } => "diff",
         Command::Compat { .. } => "compat",
+        Command::Matrix { .. } => "matrix",
         Command::Fingerprint { .. } => "fingerprint",
         Command::Deployment(_) => "deployment",
         Command::Verify(_) => "verify",
@@ -876,7 +887,53 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
                 _ => ObservatoryExit::Success,
             })
         }
-        Command::Fingerprint { wasm } => {
+        Command::Matrix { old, new } => {
+            reject_two_stdin(old, new)?;
+            let old_interface = load_interface(old)?;
+            let new_interface = load_interface(new)?;
+            let strict = assess(
+                &old_interface,
+                &new_interface,
+                observatory_platform::CompatibilityPolicy::strict(),
+            );
+            let lenient = assess(
+                &old_interface,
+                &new_interface,
+                observatory_platform::CompatibilityPolicy::lenient(),
+            );
+            let mut rows = Vec::new();
+            for kind in observatory_diff::ChangeKind::ALL {
+                let strict_count = strict.diff.summary.by_kind.get(&kind).copied().unwrap_or(0);
+                if strict_count == 0 {
+                    continue;
+                }
+                rows.push(serde_json::json!({
+                    "kind": kind.as_str(),
+                    "count": strict_count,
+                    "strict": if strict.policy.is_breaking(kind) { "breaking" } else { "note" },
+                    "lenient": if lenient.policy.is_breaking(kind) { "breaking" } else { "note" },
+                }));
+            }
+            let payload = serde_json::json!({
+                "rows": rows,
+                "strict_status": strict.status,
+                "lenient_status": lenient.status,
+            });
+            emit(format, cli.compact, "matrix", &payload, || {
+                println!("kind\tcount\tstrict\tlenient");
+                for row in payload["rows"].as_array().into_iter().flatten() {
+                    println!("{}\t{}\t{}\t{}", row["kind"], row["count"], row["strict"], row["lenient"]);
+                }
+            })?;
+            Ok(match strict.status {
+                CompatibilityStatus::Incompatible => ObservatoryExit::Incompatible,
+                _ => ObservatoryExit::Success,
+            })
+        }
+        Command::Fingerprint {
+            wasm,
+            ignore_custom_section,
+        } => {
             // Hash by streaming so large artifacts are not buffered whole. The
             // interface fingerprint still needs the bytes; when the artifact
             // exceeds the load bound it is simply omitted. Stdin is read once.
@@ -887,16 +944,30 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
                 let artifact = observatory_wasm::artifact_fingerprint_file(wasm)?;
                 (artifact, observatory_wasm::load_file(wasm).ok())
             };
-            let interface = match loaded {
-                Some(bytes) => ContractInterface::from_wasm(&bytes)
+            let interface = match loaded.as_ref() {
+                Some(bytes) => ContractInterface::from_wasm(bytes)
                     .ok()
                     .map(|interface| interface.fingerprint())
                     .transpose()?,
                 None => None,
             };
+            let artifact = if ignore_custom_section.is_empty() {
+                artifact
+            } else {
+                let bytes = loaded.as_deref().ok_or_else(|| {
+                    ObservatoryError::invalid(
+                        "--ignore-custom-section requires a readable artifact",
+                    )
+                })?;
+                observatory_wasm::artifact_fingerprint_ignoring_custom_sections(
+                    bytes,
+                    ignore_custom_section,
+                )?
+            };
             let payload = serde_json::json!({
                 "artifact_sha256": artifact,
                 "interface_sha256": interface,
+                "ignored_custom_sections": ignore_custom_section,
             });
             emit(format, cli.compact, "fingerprint", &payload, || {
                 print_fingerprint(&payload)
@@ -1279,6 +1350,7 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
                     },
                 },
                 route_limits: project.route_limits(),
+                key_limits: std::collections::BTreeMap::new(),
                 cors: project.cors(),
                 webhook_store_path: project
                     .webhook_store_path()
@@ -1447,6 +1519,22 @@ fn reject_two_stdin(old: &Path, new: &Path) -> Result<()> {
 }
 
 fn load_interface(path: &Path) -> Result<ContractInterface> {
+    if path.extension().and_then(|extension| extension.to_str()) == Some("json") {
+        let file = std::fs::File::open(path).map_err(|error| {
+            ObservatoryError::invalid(format!("cannot read `{}`: {error}", path.display()))
+        })?;
+        let bytes = observatory_core::limits::read_bounded(
+            file,
+            observatory_core::limits::MAX_WASM_BYTES,
+            &format!("interface JSON `{}`", path.display()),
+        )?;
+        return serde_json::from_slice(&bytes).map_err(|error| {
+            ObservatoryError::decode(format!(
+                "invalid canonical interface JSON in `{}`: {error}",
+                path.display()
+            ))
+        });
+    }
     let bytes = load_wasm_input(path)?;
     ContractInterface::from_wasm(&bytes)
 }
