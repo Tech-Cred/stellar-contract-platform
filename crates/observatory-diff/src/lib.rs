@@ -874,6 +874,9 @@ fn render_enum(name: &str, cases: &[observatory_spec::SpecEnumCase]) -> String {
 fn event_without_doc(event: &SpecEvent) -> SpecEvent {
     let mut event = event.clone();
     event.doc.clear();
+    for param in &mut event.params {
+        param.doc.clear();
+    }
     event
 }
 

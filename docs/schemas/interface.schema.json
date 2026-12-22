@@ -178,6 +178,7 @@
       "required": ["name", "value"],
       "properties": {
         "name": { "type": "string" },
+        "doc": { "type": "string" },
         "value": { "type": "integer", "minimum": 0 }
       }
     },
@@ -207,6 +208,7 @@
       "required": ["name", "ty", "location"],
       "properties": {
         "name": { "type": "string" },
+        "doc": { "type": "string" },
         "ty": { "$ref": "#/$defs/type" },
         "location": { "enum": ["data", "topic_list"] }
       }

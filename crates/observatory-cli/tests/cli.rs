@@ -5,13 +5,13 @@ use std::io::Write;
 
 use assert_cmd::Command;
 use observatory_testutil::spec::{
-    spec_enum_with_doc, spec_function, spec_function_with_doc, spec_struct, spec_struct_with_doc,
-    spec_union_with_doc, ty_udt,
+    spec_enum_with_doc, spec_event_with_docs, spec_function, spec_function_with_doc, spec_struct,
+    spec_struct_with_doc, spec_union_with_doc, ty_udt,
 };
 use observatory_testutil::{minimal_module, module_with_spec};
 use predicates::prelude::*;
 use serde_json::Value;
-use stellar_xdr::{ScSpecEntry, ScSpecTypeDef};
+use stellar_xdr::{ScSpecEntry, ScSpecEventDataFormat, ScSpecEventParamLocationV0, ScSpecTypeDef};
 
 fn binary() -> Command {
     Command::cargo_bin("stellar-contract-platform").expect("binary builds")
@@ -506,6 +506,18 @@ fn documented_entries() -> Vec<ScSpecEntry> {
             "Transfer status.",
             &[("Active", "The transfer is active.", 0), ("Paused", "", 1)],
         ),
+        spec_event_with_docs(
+            "transferred",
+            "An emitted transfer event.",
+            &["transfer"],
+            &[(
+                "amount",
+                "The transferred amount.",
+                ScSpecTypeDef::I128,
+                ScSpecEventParamLocationV0::Data,
+            )],
+            ScSpecEventDataFormat::SingleValue,
+        ),
     ]
 }
 
@@ -522,16 +534,54 @@ fn spec_renders_documentation_in_human_output() {
         ))
         .stdout(predicate::str::contains("A transfer recipient."))
         .stdout(predicate::str::contains("A transfer payload."))
-        .stdout(predicate::str::contains("Transfer status."));
+        .stdout(predicate::str::contains("Transfer status."))
+        .stdout(predicate::str::contains("An emitted transfer event."))
+        .stdout(predicate::str::contains("The transferred amount."));
 
-    // JSON output is unchanged: docs remain structured fields on the model.
+    // JSON output keeps docs as structured fields on the model, including
+    // event parameter docs when present.
     binary()
         .args(["spec", path, "--json"])
         .assert()
         .success()
         .stdout(predicate::str::contains(
             "\"doc\": \"Transfer tokens to a recipient.\\\\nEmits a transfer event.\"",
+        ))
+        .stdout(predicate::str::contains(
+            "\"doc\": \"An emitted transfer event.\"",
+        ))
+        .stdout(predicate::str::contains(
+            "\"doc\": \"The transferred amount.\"",
         ));
+}
+
+#[test]
+fn spec_omits_missing_event_parameter_docs_from_json() {
+    let entries = vec![spec_event_with_docs(
+        "evt",
+        "",
+        &["evt"],
+        &[(
+            "amount",
+            "",
+            ScSpecTypeDef::I128,
+            ScSpecEventParamLocationV0::Data,
+        )],
+        ScSpecEventDataFormat::SingleValue,
+    )];
+    let file = write_temp(&module_with_spec(&entries), ".wasm");
+    let output = binary()
+        .args(["spec", file.path().to_str().unwrap(), "--json"])
+        .output()
+        .expect("run binary");
+    assert!(output.status.success());
+    let document: Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
+    let param = &document["data"]["spec"]["events"][0]["params"][0];
+    assert_eq!(param["name"], "amount");
+    assert!(
+        param.get("doc").is_none(),
+        "missing doc should be omitted: {param}"
+    );
 }
 
 #[test]

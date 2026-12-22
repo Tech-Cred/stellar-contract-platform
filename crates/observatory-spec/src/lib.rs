@@ -208,6 +208,7 @@ pub fn normalize(entries: Vec<ScSpecEntry>) -> ContractSpec {
                     .into_iter()
                     .map(|param| SpecEventParam {
                         name: param.name.to_string(),
+                        doc: param.doc.to_string(),
                         ty: convert_type(param.type_),
                         location: event_location(&param.location).to_string(),
                     })
@@ -503,10 +504,14 @@ fn event_data_format(format: &ScSpecEventDataFormat) -> &'static str {
 mod tests {
     use super::*;
     use observatory_testutil::spec::{
-        spec_enum, spec_error_enum, spec_event, spec_function, spec_struct, spec_union, ty_udt,
+        spec_enum, spec_enum_with_doc, spec_error_enum, spec_error_enum_with_doc, spec_event,
+        spec_event_with_docs, spec_function, spec_function_with_doc, spec_struct,
+        spec_struct_with_doc, spec_union, spec_union_with_doc, ty_udt,
     };
     use observatory_testutil::{encode_spec_entries, module_with_spec};
-    use stellar_xdr::{ScSpecEventParamLocationV0, ScSpecTypeDef, ScSpecTypeOption};
+    use stellar_xdr::{
+        ScSpecEventDataFormat, ScSpecEventParamLocationV0, ScSpecTypeDef, ScSpecTypeOption,
+    };
 
     fn sample_entries() -> Vec<ScSpecEntry> {
         vec![
@@ -547,6 +552,49 @@ mod tests {
         );
         assert_eq!(function.outputs, vec![SpecType::Bool]);
         assert_eq!(spec.events[0].prefix_topics, vec!["transfer".to_string()]);
+    }
+
+    #[test]
+    fn preserves_documentation_strings() {
+        let entries = vec![
+            spec_function_with_doc("f", "Function docs.", &[("x", ScSpecTypeDef::U32)], None),
+            spec_struct_with_doc(
+                "S",
+                "Struct docs.",
+                &[("field", "Field docs.", ScSpecTypeDef::U32)],
+            ),
+            spec_union_with_doc(
+                "U",
+                "Union docs.",
+                &[("Case", "Union case docs.", Some(vec![ScSpecTypeDef::U32]))],
+            ),
+            spec_enum_with_doc("E", "Enum docs.", &[("Active", "Enum case docs.", 0)]),
+            spec_error_enum_with_doc("Err", "Error docs.", &[("Bad", "Error case docs.", 1)]),
+            spec_event_with_docs(
+                "evt",
+                "Event docs.",
+                &["evt"],
+                &[(
+                    "amount",
+                    "Event parameter docs.",
+                    ScSpecTypeDef::I128,
+                    ScSpecEventParamLocationV0::Data,
+                )],
+                ScSpecEventDataFormat::SingleValue,
+            ),
+        ];
+        let spec = parse(&encode_spec_entries(&entries)).unwrap();
+        assert_eq!(spec.functions[0].doc, "Function docs.");
+        assert_eq!(spec.structs[0].doc, "Struct docs.");
+        assert_eq!(spec.structs[0].fields[0].doc, "Field docs.");
+        assert_eq!(spec.unions[0].doc, "Union docs.");
+        assert_eq!(spec.unions[0].cases[0].doc, "Union case docs.");
+        assert_eq!(spec.enums[0].doc, "Enum docs.");
+        assert_eq!(spec.enums[0].cases[0].doc, "Enum case docs.");
+        assert_eq!(spec.error_enums[0].doc, "Error docs.");
+        assert_eq!(spec.error_enums[0].cases[0].doc, "Error case docs.");
+        assert_eq!(spec.events[0].doc, "Event docs.");
+        assert_eq!(spec.events[0].params[0].doc, "Event parameter docs.");
     }
 
     #[test]

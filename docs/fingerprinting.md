@@ -33,29 +33,34 @@ and preserves sequence-keyed collections, so:
 
 ### Documentation-insensitive fingerprints
 
-Documentation strings are part of the canonical interface by default, so a
-doc-only edit changes the interface fingerprint. Consumers that treat
-documentation as cosmetic can opt out with `CanonicalizeOptions`:
+Documentation strings are preserved in the canonical interface and its JSON,
+but they are excluded from interface fingerprints by default so a doc-only edit
+does not change the digest. This keeps fingerprints stable across wording
+changes and preserves existing digests for contracts.
+
+Consumers that want documentation hashing can opt in explicitly with
+`CanonicalizeOptions::including_docs()` (or its alias `hashing_docs()`):
 
 ```rust
 use observatory_interface::{CanonicalizeOptions, ContractInterface};
 
 let interface = ContractInterface::from_wasm(&wasm)?;
-let fingerprint = interface.fingerprint_with(CanonicalizeOptions::ignoring_docs())?;
+let fingerprint = interface.fingerprint_with(CanonicalizeOptions::including_docs())?;
 ```
 
-`CanonicalizeOptions::ignoring_docs()` clears `doc` strings from functions,
-parameters, structs, fields, unions, cases, enums, error enums, and events
-before serializing or hashing. `canonicalize_with` mutates the interface the
-same way; `canonical_json_with` and `fingerprint_with` work on a copy. The
-default (`CanonicalizeOptions::standard()`, and the existing `canonicalize`,
-`canonical_json`, and `fingerprint` methods) keeps documentation included and
-produces the same digests as before.
+`CanonicalizeOptions::ignoring_docs()` (also the default and `standard()`)
+clears `doc` strings from functions, parameters, structs, fields, unions,
+cases, enums, error enums, events, and event parameters before serializing or
+hashing. `canonicalize_with` mutates the interface the same way;
+`canonical_json_with` and `fingerprint_with` work on a copy. Plain
+`canonicalize()` preserves documentation on the interface, and plain
+`canonical_json()` includes it.
 
 Trade-off: an ignoring-docs fingerprint deliberately does not cover public
 documentation. A change that only edits documentation will not be detected by
-the digest, which is the intent for consumers that ignore docs, but it also
-means the fingerprint cannot be used to audit documentation changes.
+the digest, which is the intent for defaults that ignore docs, but it also
+means the fingerprint cannot be used to audit documentation changes unless
+`including_docs()` is selected.
 
 Known-value test vectors pin the digest of representative interfaces to detect
 accidental format changes. The vectors in

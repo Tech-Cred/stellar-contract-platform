@@ -15,12 +15,14 @@
 //! interface can have different implementations, so interface equality does not
 //! imply implementation equality.
 //!
-//! Documentation strings are part of the canonical interface by default, so a
-//! doc-only edit changes the fingerprint. Pass
-//! [`CanonicalizeOptions::ignoring_docs`] to [`ContractInterface::fingerprint_with`]
-//! or [`ContractInterface::canonicalize_with`] to clear doc strings first. That
-//! makes the fingerprint insensitive to documentation edits at the cost of not
-//! covering the public documentation itself.
+//! Documentation strings are preserved in the canonical interface and its JSON,
+//! but they are excluded from fingerprints by default so doc-only edits do not
+//! change the digest. Pass [`CanonicalizeOptions::including_docs`] (or
+//! [`CanonicalizeOptions::hashing_docs`]) to [`ContractInterface::fingerprint_with`]
+//! to opt in to hashing documentation, or
+//! [`CanonicalizeOptions::ignoring_docs`] to
+//! [`ContractInterface::canonicalize_with`] to clear doc strings from an
+//! interface.
 
 use observatory_core::hash::sha256_hex;
 use observatory_core::{ObservatoryError, Result};
@@ -34,9 +36,10 @@ pub const INTERFACE_SCHEMA_VERSION: &str = "1.0";
 
 /// Options controlling how an interface is canonicalized and fingerprinted.
 ///
-/// The default keeps documentation strings included, preserving the existing
-/// canonical JSON and fingerprint digests.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// The default ignores documentation strings for fingerprint stability, while
+/// still leaving them on the in-memory [`ContractInterface`] and its JSON.
+/// Enabling [`CanonicalizeOptions::including_docs`] opts in to hashing docs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CanonicalizeOptions {
     /// Clear documentation strings from every entity before serialization.
     ///
@@ -47,17 +50,38 @@ pub struct CanonicalizeOptions {
     pub ignore_docs: bool,
 }
 
+impl Default for CanonicalizeOptions {
+    fn default() -> Self {
+        Self::ignoring_docs()
+    }
+}
+
 impl CanonicalizeOptions {
-    /// Default options: documentation strings are kept.
+    /// Default fingerprinting options: documentation strings are ignored.
     #[must_use]
     pub const fn standard() -> Self {
-        Self { ignore_docs: false }
+        Self::ignoring_docs()
     }
 
     /// Clear documentation strings before serialization.
     #[must_use]
     pub const fn ignoring_docs() -> Self {
         Self { ignore_docs: true }
+    }
+
+    /// Include documentation strings when serializing or fingerprinting.
+    ///
+    /// This opts in to hashing documentation, so a doc-only edit changes the
+    /// canonical JSON and fingerprint.
+    #[must_use]
+    pub const fn including_docs() -> Self {
+        Self { ignore_docs: false }
+    }
+
+    /// Alias for [`CanonicalizeOptions::including_docs`].
+    #[must_use]
+    pub const fn hashing_docs() -> Self {
+        Self::including_docs()
     }
 }
 
@@ -112,21 +136,27 @@ impl ContractInterface {
     }
 
     /// Sort all name-keyed collections. Field/parameter/case order is preserved.
+    ///
+    /// Documentation strings are preserved on the interface.
     pub fn canonicalize(&mut self) {
-        self.canonicalize_with(CanonicalizeOptions::standard());
+        self.sort_entities();
     }
 
     /// Canonicalize with explicit options, optionally clearing documentation.
     pub fn canonicalize_with(&mut self, options: CanonicalizeOptions) {
+        self.sort_entities();
+        if options.ignore_docs {
+            self.clear_docs();
+        }
+    }
+
+    fn sort_entities(&mut self) {
         self.functions.sort_by(|a, b| a.name.cmp(&b.name));
         self.structs.sort_by(|a, b| a.name.cmp(&b.name));
         self.unions.sort_by(|a, b| a.name.cmp(&b.name));
         self.enums.sort_by(|a, b| a.name.cmp(&b.name));
         self.error_enums.sort_by(|a, b| a.name.cmp(&b.name));
         self.events.sort_by(|a, b| a.name.cmp(&b.name));
-        if options.ignore_docs {
-            self.clear_docs();
-        }
     }
 
     fn clear_docs(&mut self) {
@@ -162,6 +192,9 @@ impl ContractInterface {
         }
         for event in &mut self.events {
             event.doc.clear();
+            for param in &mut event.params {
+                param.doc.clear();
+            }
         }
     }
 
@@ -295,8 +328,12 @@ impl ContractInterface {
     }
 
     /// The deterministic SHA-256 fingerprint of the canonical interface.
+    ///
+    /// Documentation strings are ignored by default so doc-only edits do not
+    /// change the fingerprint. Use [`ContractInterface::fingerprint_with`] with
+    /// [`CanonicalizeOptions::including_docs`] to hash documentation too.
     pub fn fingerprint(&self) -> Result<String> {
-        self.fingerprint_with(CanonicalizeOptions::standard())
+        self.fingerprint_with(CanonicalizeOptions::default())
     }
 
     /// The deterministic SHA-256 fingerprint with explicit canonicalization
@@ -349,18 +386,27 @@ fn union_shape(item: &SpecUnion) -> SpecUnion {
 fn enum_shape(item: &SpecEnum) -> SpecEnum {
     let mut shape = item.clone();
     shape.doc.clear();
+    for case in &mut shape.cases {
+        case.doc.clear();
+    }
     shape
 }
 
 fn error_enum_shape(item: &SpecErrorEnum) -> SpecErrorEnum {
     let mut shape = item.clone();
     shape.doc.clear();
+    for case in &mut shape.cases {
+        case.doc.clear();
+    }
     shape
 }
 
 fn event_shape(item: &SpecEvent) -> SpecEvent {
     let mut shape = item.clone();
     shape.doc.clear();
+    for param in &mut shape.params {
+        param.doc.clear();
+    }
     shape
 }
 
@@ -572,7 +618,7 @@ mod tests {
     }
 
     #[test]
-    fn ignore_docs_option_ignores_documentation_only_edits() {
+    fn doc_only_edits_are_ignored_by_default_and_can_be_hashed_explicitly() {
         use observatory_testutil::spec::{spec_error_enum, spec_event, spec_union};
         use stellar_xdr::ScSpecEventParamLocationV0;
 
@@ -605,11 +651,18 @@ mod tests {
         documented.error_enums[0].doc = "error docs".to_string();
         documented.error_enums[0].cases[0].doc = "error case docs".to_string();
         documented.events[0].doc = "event docs".to_string();
+        documented.events[0].params[0].doc = "event parameter docs".to_string();
 
-        // The default keeps documentation, so doc-only edits change the digest.
-        assert_ne!(
+        // The default ignores documentation, so doc-only edits keep the digest.
+        assert_eq!(
             plain.fingerprint().unwrap(),
             documented.fingerprint().unwrap()
+        );
+        assert_eq!(
+            plain
+                .fingerprint_with(CanonicalizeOptions::default())
+                .unwrap(),
+            plain.fingerprint().unwrap()
         );
 
         let ignoring = CanonicalizeOptions::ignoring_docs();
@@ -621,12 +674,19 @@ mod tests {
             plain.canonical_json_with(ignoring).unwrap(),
             documented.canonical_json_with(ignoring).unwrap()
         );
-        assert_eq!(
-            plain
-                .fingerprint_with(CanonicalizeOptions::default())
-                .unwrap(),
-            plain.fingerprint().unwrap()
+
+        // Documentation hashing is opt-in.
+        let hashing = CanonicalizeOptions::including_docs();
+        assert_eq!(hashing, CanonicalizeOptions::hashing_docs());
+        assert_ne!(
+            plain.fingerprint_with(hashing).unwrap(),
+            documented.fingerprint_with(hashing).unwrap()
         );
+        assert_ne!(
+            plain.canonical_json_with(hashing).unwrap(),
+            documented.canonical_json_with(hashing).unwrap()
+        );
+
         // Serializing with the option does not mutate the interface.
         assert_eq!(documented.functions[0].doc, "function docs");
 
@@ -635,11 +695,45 @@ mod tests {
         assert_eq!(cleared.fingerprint().unwrap(), plain.fingerprint().unwrap());
         assert!(cleared.functions[0].doc.is_empty());
         assert!(cleared.functions[0].inputs[0].doc.is_empty());
+        assert!(cleared.structs[0].doc.is_empty());
         assert!(cleared.structs[0].fields[0].doc.is_empty());
+        assert!(cleared.unions[0].doc.is_empty());
         assert!(cleared.unions[0].cases[0].doc.is_empty());
+        assert!(cleared.enums[0].doc.is_empty());
         assert!(cleared.enums[0].cases[0].doc.is_empty());
+        assert!(cleared.error_enums[0].doc.is_empty());
         assert!(cleared.error_enums[0].cases[0].doc.is_empty());
         assert!(cleared.events[0].doc.is_empty());
+        assert!(cleared.events[0].params[0].doc.is_empty());
+    }
+
+    #[test]
+    fn canonicalize_preserves_documentation_and_normalization_carries_docs() {
+        use observatory_testutil::spec::{spec_event_with_docs, spec_function_with_doc};
+        use stellar_xdr::{ScSpecEventDataFormat, ScSpecEventParamLocationV0};
+
+        let interface = ContractInterface::from_spec(spec(vec![
+            spec_function_with_doc("f", "Function docs.", &[], None),
+            spec_event_with_docs(
+                "evt",
+                "Event docs.",
+                &["evt"],
+                &[(
+                    "amount",
+                    "Event parameter docs.",
+                    ScSpecTypeDef::I128,
+                    ScSpecEventParamLocationV0::Data,
+                )],
+                ScSpecEventDataFormat::SingleValue,
+            ),
+        ]));
+        assert_eq!(interface.functions[0].doc, "Function docs.");
+        assert_eq!(interface.events[0].doc, "Event docs.");
+        assert_eq!(interface.events[0].params[0].doc, "Event parameter docs.");
+
+        let mut canonical = interface.clone();
+        canonical.canonicalize();
+        assert_eq!(canonical, interface);
     }
 
     #[test]

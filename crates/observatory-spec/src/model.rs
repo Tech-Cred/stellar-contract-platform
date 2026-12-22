@@ -233,6 +233,12 @@ pub struct SpecErrorEnum {
 pub struct SpecEventParam {
     /// Parameter name.
     pub name: String,
+    /// Documentation string.
+    ///
+    /// Empty documentation is omitted from JSON so existing canonical output
+    /// and interface fingerprints are unchanged for undocumented parameters.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub doc: String,
     /// Parameter type.
     pub ty: SpecType,
     /// Where the parameter appears: `data` or `topic_list`.

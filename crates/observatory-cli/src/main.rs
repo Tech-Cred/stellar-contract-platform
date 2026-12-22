@@ -2212,6 +2212,13 @@ fn print_spec(spec: &observatory_spec::ContractSpec, summary: &observatory_spec:
                 .unwrap_or_else(|| "()".to_string())
         );
         print_doc(&function.doc, "      ");
+        for input in &function.inputs {
+            if input.doc.trim().is_empty() {
+                continue;
+            }
+            println!("      param {}: {}", input.name, input.ty);
+            print_doc(&input.doc, "        ");
+        }
     }
     for item in &spec.structs {
         println!("  struct {}", item.name);
@@ -2228,6 +2235,17 @@ fn print_spec(spec: &observatory_spec::ContractSpec, summary: &observatory_spec:
     for item in &spec.error_enums {
         println!("  error enum {}", item.name);
         print_doc(&item.doc, "      ");
+    }
+    for event in &spec.events {
+        println!("  event {}", event.name);
+        print_doc(&event.doc, "      ");
+        for param in &event.params {
+            println!(
+                "      param {}: {} ({})",
+                param.name, param.ty, param.location
+            );
+            print_doc(&param.doc, "        ");
+        }
     }
 }
 

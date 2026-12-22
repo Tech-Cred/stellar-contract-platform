@@ -179,6 +179,36 @@ pub fn spec_event_with_doc(
     })
 }
 
+/// A `ScSpecEntry::EventV0` with explicit event and parameter docs.
+///
+/// Each parameter is `(name, doc, type, location)`.
+#[must_use]
+pub fn spec_event_with_docs(
+    name: &str,
+    doc: &str,
+    prefix_topics: &[&str],
+    params: &[(&str, &str, ScSpecTypeDef, ScSpecEventParamLocationV0)],
+    data_format: ScSpecEventDataFormat,
+) -> ScSpecEntry {
+    let params = params
+        .iter()
+        .map(|(name, param_doc, ty, location)| ScSpecEventParamV0 {
+            doc: sm::<1024>(param_doc),
+            name: sm(name),
+            type_: ty.clone(),
+            location: *location,
+        })
+        .collect();
+    ScSpecEntry::EventV0(ScSpecEventV0 {
+        doc: sm::<1024>(doc),
+        lib: Default::default(),
+        name: sym(name),
+        prefix_topics: vecm(prefix_topics.iter().map(|t| sym(t)).collect()),
+        params: vecm(params),
+        data_format,
+    })
+}
+
 /// A `ScSpecEntry::FunctionV0` with a documentation string and the given inputs.
 #[must_use]
 pub fn spec_function_with_doc(
