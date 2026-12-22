@@ -25,6 +25,10 @@ keyed by network name (`public`, `testnet`, or `futurenet`), and select one with
 `--profile <NAME>` or the top-level `profile` field. The flag wins over the
 field. Profiles are validated while the file is parsed: a key that is not a
 known network, an unknown `policy`, or an invalid `endpoint` is an error.
+Keep using the single `endpoint` field for one provider, or configure an
+ordered `endpoints` list with the primary first and fallback providers after it.
+These profile fields are mutually exclusive; a selected profile list replaces
+the base `rpc.endpoint`.
 
 ## Environment overrides
 
@@ -81,6 +85,10 @@ rpc:
   connect_timeout_secs: 10   # default: 10
   read_timeout_secs: 30      # default: 30
   max_response_bytes: 8388608  # default: 8 MiB; must be > 0
+  cache:
+    enabled: false           # default: false
+    ttl_secs: 30             # default: 30; must be > 0
+    max_entries: 256         # default: 256; must be > 0
 
 api:
   require_auth: true
@@ -127,7 +135,9 @@ profile: testnet          # profile selected when --profile is omitted
 
 profiles:
   testnet:
-    endpoint: https://soroban-testnet.stellar.org
+    endpoints:
+      - https://soroban-testnet.stellar.org
+      - https://rpc-backup.example.org
     policy: lenient
   public:
     policy: strict
@@ -193,7 +203,11 @@ Events are redacted before being appended as JSON lines. The active file is
 | `rpc.endpoint` | Default endpoint for `deployment inspect`, `verify artifact`, `verify interface`, and `events` live RPC when neither `--rpc-url` nor a profile overrides it (requires a CLI built with `--features live`; otherwise fixtures are required). |
 | `rpc.connect_timeout_secs` | Connect timeout for RPC requests; defaults to 10 seconds. Zero is rejected. |
 | `rpc.read_timeout_secs` | Read timeout for RPC response headers and body; defaults to 30 seconds. Zero is rejected. |
+| `rpc.cache.enabled` | Enables bounded TTL caching for successful `getNetwork`, `getLedgerEntries`, and `getContractData` responses. Disabled by default; errors are never cached. |
+| `rpc.cache.ttl_secs` | Lifetime of cached read results; defaults to 30 seconds and must be positive. |
+| `rpc.cache.max_entries` | Maximum number of cached request/parameter pairs; defaults to 256 and must be positive. |
 | `profiles.<network>.endpoint` | Endpoint override when that profile is selected. |
+| `profiles.<network>.endpoints` | Ordered primary and fallback endpoints; mutually exclusive with the single `endpoint` field. |
 | `profiles.<network>.policy` | Compatibility-policy override when that profile is selected. |
 | `profile` | Profile used when `--profile` is omitted. |
 | `ci.fail_on` | Comma-separated verification statuses that fail the build: `MISMATCH`, `INSUFFICIENT_DATA`, `ERROR`. Defaults to all three. |
@@ -214,9 +228,23 @@ Everything is validated while the file is parsed, before any command runs.
 - An unknown `analysis.compatibility.policy` is an error.
 - `project.network` must be a known network (`public`, `testnet`, or `futurenet`).
 - `rpc.endpoint` must be a valid `https` endpoint (loopback `http` is allowed).
+- `rpc.cache.ttl_secs` and `rpc.cache.max_entries` must be positive.
 - A profile key that is not a known network name is an error.
 - A profile `policy` other than `strict`, `lenient`, or `additive` is an error.
 - A profile `endpoint` must be a valid `https` endpoint (loopback `http` is allowed).
+- A profile's ordered `endpoints` list must be non-empty, contain only valid
+  endpoints, and cannot be combined with its legacy `endpoint` field. The first
+  endpoint is tried first; the rest are fallback providers. Live RPC commands
+  apply the existing SSRF policy to every endpoint before sending requests.
+- Each failover endpoint receives one attempt per RPC call. If a surrounding
+  retry policy is used, it repeats the full endpoint list. Only retryable
+  transport and provider errors trigger failover; protocol and request errors
+  stop immediately. Exhaustion reports endpoint hosts and error kinds without
+  echoing provider payloads. `RpcClient::last_endpoint()` returns the scheme,
+  host, and port for the last network-served request without its path or query.
+- The read cache uses exact method and parameter values as keys, expires entries
+  after the configured TTL, and evicts the oldest entry at capacity. Library
+  clients expose cumulative `cache_stats()` counters and `clear_cache()`.
 - Selecting an unknown profile is an error.
 - An unknown `audit.enabled` or `audit.severity` rule id is an error.
 - A `ci.fail_on` status other than `MISMATCH`, `INSUFFICIENT_DATA`, or `ERROR`

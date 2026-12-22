@@ -9,8 +9,12 @@
 //! modelled is intentionally absent rather than guessed.
 
 use std::cell::RefCell;
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, VecDeque};
-use std::time::Duration;
+use std::hash::BuildHasher;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use observatory_core::{ObservatoryError, Result};
 use serde::{Deserialize, Serialize};
@@ -49,6 +53,126 @@ pub const DEFAULT_RETRY_MAX_DELAY: Duration = Duration::from_secs(2);
 pub trait Transport {
     /// Send a JSON-RPC request envelope and return the response envelope.
     fn send(&self, request: &Value) -> Result<Value>;
+
+    /// The endpoint used for the most recently served request, when known.
+    fn last_endpoint(&self) -> Option<&Endpoint> {
+        None
+    }
+
+    /// Clear endpoint metadata when a request is served without transport.
+    fn clear_last_endpoint(&self) {}
+}
+
+/// A transport that tries validated endpoints in order on retryable failures.
+///
+/// Each endpoint receives one attempt per request. A surrounding retry policy
+/// retries the complete endpoint list. Non-retryable transport or JSON-RPC
+/// errors stop failover immediately.
+#[derive(Debug)]
+pub struct FailoverTransport<T> {
+    endpoints: Vec<(Endpoint, T)>,
+    last_endpoint_index: AtomicUsize,
+}
+
+impl<T> FailoverTransport<T> {
+    /// Create a failover transport from an ordered, non-empty endpoint list.
+    pub fn new(endpoints: Vec<(Endpoint, T)>) -> Result<Self> {
+        if endpoints.is_empty() {
+            return Err(ObservatoryError::invalid(
+                "RPC failover requires at least one endpoint",
+            ));
+        }
+        Ok(FailoverTransport {
+            endpoints,
+            last_endpoint_index: AtomicUsize::new(usize::MAX),
+        })
+    }
+}
+
+impl<T: Transport> Transport for FailoverTransport<T> {
+    fn send(&self, request: &Value) -> Result<Value> {
+        self.last_endpoint_index
+            .store(usize::MAX, Ordering::Release);
+        let mut failures = Vec::with_capacity(self.endpoints.len());
+
+        for (index, (endpoint, transport)) in self.endpoints.iter().enumerate() {
+            match transport.send(request) {
+                Ok(response) => {
+                    if response.get("id") != request.get("id") {
+                        self.last_endpoint_index.store(index, Ordering::Release);
+                        return Ok(response);
+                    }
+                    if let Some((kind, code)) = retryable_response_error(&response) {
+                        failures.push(format!(
+                            "{}: {} JSON-RPC error (code {code})",
+                            endpoint_label(endpoint),
+                            kind
+                        ));
+                        continue;
+                    }
+                    self.last_endpoint_index.store(index, Ordering::Release);
+                    return Ok(response);
+                }
+                Err(error) if is_retryable(&error) => {
+                    failures.push(endpoint_error_summary(endpoint, &error));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+
+        Err(ObservatoryError::from_rpc_error(RpcError::new(
+            RpcErrorKind::Transport,
+            None,
+            format!(
+                "RPC failover exhausted all endpoints: {}",
+                failures.join("; ")
+            ),
+        )))
+    }
+
+    fn last_endpoint(&self) -> Option<&Endpoint> {
+        let index = self.last_endpoint_index.load(Ordering::Acquire);
+        self.endpoints.get(index).map(|(endpoint, _)| endpoint)
+    }
+
+    fn clear_last_endpoint(&self) {
+        self.last_endpoint_index
+            .store(usize::MAX, Ordering::Release);
+    }
+}
+
+fn retryable_response_error(response: &Value) -> Option<(RpcErrorKind, i64)> {
+    let code = response.get("error")?.get("code")?.as_i64()?;
+    let kind = RpcErrorKind::from_code(code);
+    is_retryable_kind(kind).then_some((kind, code))
+}
+
+fn endpoint_error_summary(endpoint: &Endpoint, error: &ObservatoryError) -> String {
+    match error.rpc_error() {
+        Some(rpc_error) => format!(
+            "{}: {}{}",
+            endpoint_label(endpoint),
+            rpc_error.kind(),
+            rpc_error
+                .code()
+                .map_or_else(String::new, |code| format!(" (code {code})"))
+        ),
+        None => format!("{}: {}", endpoint_label(endpoint), error.code()),
+    }
+}
+
+fn endpoint_label(endpoint: &Endpoint) -> String {
+    let scheme = endpoint
+        .as_str()
+        .split_once("://")
+        .map_or("https", |(scheme, _)| scheme);
+    let host = endpoint.host();
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    format!("{scheme}://{host}:{}", endpoint.port())
 }
 
 /// A blocking clock, injectable so retry tests never wait.
@@ -67,6 +191,32 @@ impl Clock for SystemClock {
     }
 }
 
+/// Source of bounded retry jitter.
+pub trait JitterSource {
+    /// Return a sample in the inclusive range from zero to `max_delay`.
+    ///
+    /// The retry policy clamps samples from custom sources to this bound.
+    fn sample(&self, max_delay: Duration) -> Duration;
+}
+
+/// Non-cryptographic system-seeded jitter source for live retries.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemJitter;
+
+impl JitterSource for SystemJitter {
+    fn sample(&self, max_delay: Duration) -> Duration {
+        static NEXT_SAMPLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let sample = RandomState::new().hash_one(NEXT_SAMPLE.fetch_add(1, Ordering::Relaxed));
+        let upper = max_delay.as_nanos().min(u64::MAX as u128) as u64;
+        let nanos = if upper == u64::MAX {
+            sample
+        } else {
+            sample % (upper + 1)
+        };
+        Duration::from_nanos(nanos)
+    }
+}
+
 /// A bounded retry policy for transient RPC failures.
 ///
 /// Only transport failures and server-side JSON-RPC errors
@@ -76,11 +226,15 @@ impl Clock for SystemClock {
 /// cannot succeed. Delays grow exponentially from
 /// [`RetryPolicy::base_delay`], are capped at [`RetryPolicy::max_delay`], and
 /// the total number of attempts is bounded by [`RetryPolicy::max_attempts`].
+/// Retries remain deterministic by default. [`RetryPolicy::with_jitter`] opts
+/// into full jitter, sampling between zero and the corresponding capped
+/// exponential delay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryPolicy {
     max_attempts: u32,
     base_delay: Duration,
     max_delay: Duration,
+    jitter: bool,
 }
 
 impl Default for RetryPolicy {
@@ -89,6 +243,7 @@ impl Default for RetryPolicy {
             max_attempts: DEFAULT_MAX_RETRY_ATTEMPTS,
             base_delay: DEFAULT_RETRY_BASE_DELAY,
             max_delay: DEFAULT_RETRY_MAX_DELAY,
+            jitter: false,
         }
     }
 }
@@ -115,7 +270,22 @@ impl RetryPolicy {
             max_attempts,
             base_delay,
             max_delay,
+            jitter: false,
         })
+    }
+
+    /// Enable full jitter, sampling each retry delay from zero through the
+    /// existing exponential delay cap.
+    #[must_use]
+    pub fn with_jitter(mut self) -> Self {
+        self.jitter = true;
+        self
+    }
+
+    /// Whether this policy applies retry jitter.
+    #[must_use]
+    pub fn jitter_enabled(&self) -> bool {
+        self.jitter
     }
 
     /// The maximum number of attempts, including the first.
@@ -142,6 +312,16 @@ impl RetryPolicy {
         let factor = 1u32 << attempt.saturating_sub(1).min(31);
         self.base_delay.saturating_mul(factor).min(self.max_delay)
     }
+
+    /// The retry delay after sampling full jitter, bounded by `delay_for`.
+    #[must_use]
+    pub fn delay_for_with_jitter(&self, attempt: u32, source: &dyn JitterSource) -> Duration {
+        if !self.jitter {
+            return self.delay_for(attempt);
+        }
+        let bound = self.delay_for(attempt);
+        source.sample(bound).min(bound)
+    }
 }
 
 /// Whether a failure is transient and safe to retry.
@@ -151,22 +331,37 @@ impl RetryPolicy {
 #[must_use]
 pub fn is_retryable(error: &ObservatoryError) -> bool {
     match error {
-        ObservatoryError::Rpc(error) => matches!(
-            error.kind(),
-            RpcErrorKind::Transport | RpcErrorKind::Internal | RpcErrorKind::Server
-        ),
+        ObservatoryError::Rpc(error) => is_retryable_kind(error.kind()),
         _ => false,
     }
 }
 
+fn is_retryable_kind(kind: RpcErrorKind) -> bool {
+    matches!(
+        kind,
+        RpcErrorKind::Transport | RpcErrorKind::Internal | RpcErrorKind::Server
+    )
+}
+
 /// Run `operation` under a bounded retry policy, sleeping on `clock` between
-/// attempts.
+/// attempts. A jitter-enabled policy uses [`SystemJitter`].
 ///
 /// `operation` receives the 1-based attempt number. The first non-retryable
 /// error, or the error from the final attempt, is returned unchanged.
 pub fn retry_call<T>(
     policy: &RetryPolicy,
     clock: &dyn Clock,
+    operation: impl FnMut(u32) -> Result<T>,
+) -> Result<T> {
+    retry_call_with_jitter(policy, clock, &SystemJitter, operation)
+}
+
+/// Run `operation` under a bounded retry policy with an injectable jitter
+/// source. This keeps jittered retry tests deterministic.
+pub fn retry_call_with_jitter<T>(
+    policy: &RetryPolicy,
+    clock: &dyn Clock,
+    jitter: &dyn JitterSource,
     mut operation: impl FnMut(u32) -> Result<T>,
 ) -> Result<T> {
     let mut attempt = 1;
@@ -174,7 +369,7 @@ pub fn retry_call<T>(
         match operation(attempt) {
             Ok(value) => return Ok(value),
             Err(error) if attempt < policy.max_attempts && is_retryable(&error) => {
-                clock.sleep(policy.delay_for(attempt));
+                clock.sleep(policy.delay_for_with_jitter(attempt, jitter));
                 attempt += 1;
             }
             Err(error) => return Err(error),
@@ -491,11 +686,226 @@ pub struct HealthResult {
     pub ledger_retention_window: u32,
 }
 
+/// Default TTL for the optional read-only RPC cache.
+pub const DEFAULT_RPC_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// Default maximum number of entries in the optional read-only RPC cache.
+pub const DEFAULT_RPC_CACHE_CAPACITY: usize = 256;
+
+/// Bounds and expiry for the optional read-only RPC cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RpcCacheConfig {
+    ttl: Duration,
+    capacity: usize,
+}
+
+impl RpcCacheConfig {
+    /// Create a cache configuration, rejecting a zero TTL or capacity.
+    pub fn new(ttl: Duration, capacity: usize) -> Result<Self> {
+        if ttl.is_zero() {
+            return Err(ObservatoryError::invalid(
+                "RPC cache TTL must be greater than zero",
+            ));
+        }
+        if capacity == 0 {
+            return Err(ObservatoryError::invalid(
+                "RPC cache capacity must be greater than zero",
+            ));
+        }
+        Ok(RpcCacheConfig { ttl, capacity })
+    }
+
+    /// Cache entry lifetime.
+    #[must_use]
+    pub fn ttl(&self) -> Duration {
+        self.ttl
+    }
+
+    /// Maximum number of cached request keys.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+}
+
+impl Default for RpcCacheConfig {
+    fn default() -> Self {
+        RpcCacheConfig {
+            ttl: DEFAULT_RPC_CACHE_TTL,
+            capacity: DEFAULT_RPC_CACHE_CAPACITY,
+        }
+    }
+}
+
+/// Monotonic time source for deterministic cache expiry tests.
+pub trait CacheClock: Send + Sync {
+    /// Elapsed monotonic time from an arbitrary origin.
+    fn now(&self) -> Duration;
+}
+
+/// Monotonic system clock used by live clients.
+#[derive(Debug)]
+pub struct SystemCacheClock(Instant);
+
+impl Default for SystemCacheClock {
+    fn default() -> Self {
+        SystemCacheClock(Instant::now())
+    }
+}
+
+impl CacheClock for SystemCacheClock {
+    fn now(&self) -> Duration {
+        self.0.elapsed()
+    }
+}
+
+/// Current cumulative read-cache counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RpcCacheStats {
+    /// Successful lookups served from cache.
+    pub hits: u64,
+    /// Cacheable requests not served from cache.
+    pub misses: u64,
+    /// Entries currently retained.
+    pub entries: usize,
+    /// Entries evicted to enforce the configured capacity.
+    pub evictions: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct RpcCacheKey {
+    method: String,
+    params: String,
+}
+
+#[derive(Debug)]
+struct RpcCacheEntry {
+    value: Value,
+    expires_at: Duration,
+    insertion_order: u64,
+}
+
+#[derive(Default)]
+struct RpcCacheState {
+    entries: BTreeMap<RpcCacheKey, RpcCacheEntry>,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+    next_insertion_order: u64,
+}
+
+#[derive(Clone)]
+struct CacheClockHandle(Arc<dyn CacheClock>);
+
+impl std::fmt::Debug for CacheClockHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("CacheClock")
+    }
+}
+
+#[derive(Clone)]
+struct RpcReadCache {
+    config: RpcCacheConfig,
+    clock: CacheClockHandle,
+    state: Arc<Mutex<RpcCacheState>>,
+}
+
+impl std::fmt::Debug for RpcReadCache {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RpcReadCache")
+            .field("config", &self.config)
+            .field("stats", &self.stats())
+            .finish()
+    }
+}
+
+impl RpcReadCache {
+    fn new(config: RpcCacheConfig, clock: Arc<dyn CacheClock>) -> Self {
+        RpcReadCache {
+            config,
+            clock: CacheClockHandle(clock),
+            state: Arc::new(Mutex::new(RpcCacheState::default())),
+        }
+    }
+
+    fn lookup(&self, key: &RpcCacheKey) -> Option<Value> {
+        let now = self.clock.0.now();
+        let mut state = self.state.lock().expect("RPC cache lock poisoned");
+        if state
+            .entries
+            .get(key)
+            .is_some_and(|entry| now >= entry.expires_at)
+        {
+            state.entries.remove(key);
+        }
+        let value = state.entries.get(key).map(|entry| entry.value.clone());
+        match value {
+            Some(value) => {
+                state.hits = state.hits.saturating_add(1);
+                Some(value)
+            }
+            None => {
+                state.misses = state.misses.saturating_add(1);
+                None
+            }
+        }
+    }
+
+    fn insert(&self, key: RpcCacheKey, value: Value) {
+        let now = self.clock.0.now();
+        let mut state = self.state.lock().expect("RPC cache lock poisoned");
+        if !state.entries.contains_key(&key) && state.entries.len() >= self.config.capacity {
+            let oldest = state
+                .entries
+                .iter()
+                .min_by(|(left_key, left), (right_key, right)| {
+                    left.insertion_order
+                        .cmp(&right.insertion_order)
+                        .then_with(|| left_key.cmp(right_key))
+                })
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                state.entries.remove(&oldest);
+                state.evictions = state.evictions.saturating_add(1);
+            }
+        }
+        let insertion_order = state.next_insertion_order;
+        state.next_insertion_order = state.next_insertion_order.saturating_add(1);
+        state.entries.insert(
+            key,
+            RpcCacheEntry {
+                value,
+                expires_at: now.saturating_add(self.config.ttl),
+                insertion_order,
+            },
+        );
+    }
+
+    fn stats(&self) -> RpcCacheStats {
+        let state = self.state.lock().expect("RPC cache lock poisoned");
+        RpcCacheStats {
+            hits: state.hits,
+            misses: state.misses,
+            entries: state.entries.len(),
+            evictions: state.evictions,
+        }
+    }
+
+    fn clear(&self) -> usize {
+        let mut state = self.state.lock().expect("RPC cache lock poisoned");
+        let removed = state.entries.len();
+        state.entries.clear();
+        removed
+    }
+}
+
 /// A typed RPC client over a [`Transport`].
 #[derive(Debug, Clone)]
 pub struct RpcClient<T: Transport> {
     endpoint: Endpoint,
     transport: T,
+    cache: Option<RpcReadCache>,
 }
 
 impl<T: Transport> RpcClient<T> {
@@ -504,6 +914,7 @@ impl<T: Transport> RpcClient<T> {
         RpcClient {
             endpoint,
             transport,
+            cache: None,
         }
     }
 
@@ -513,15 +924,91 @@ impl<T: Transport> RpcClient<T> {
         &self.endpoint
     }
 
+    /// A safe scheme/host/port label for the endpoint that served the most
+    /// recent network request, when known. URL paths and query values are omitted.
+    #[must_use]
+    pub fn last_endpoint(&self) -> Option<String> {
+        self.transport.last_endpoint().map(endpoint_label)
+    }
+
+    /// Enable bounded TTL caching for network info, ledger entries, and
+    /// contract data. The cache is disabled for clients created with `new`.
+    #[must_use]
+    pub fn with_cache_config(mut self, config: RpcCacheConfig) -> Self {
+        self.cache = Some(RpcReadCache::new(
+            config,
+            Arc::new(SystemCacheClock::default()),
+        ));
+        self
+    }
+
+    /// Enable bounded TTL caching with an injected monotonic clock.
+    #[must_use]
+    pub fn with_cache_config_and_clock(
+        mut self,
+        config: RpcCacheConfig,
+        clock: Arc<dyn CacheClock>,
+    ) -> Self {
+        self.cache = Some(RpcReadCache::new(config, clock));
+        self
+    }
+
+    /// Snapshot cumulative read-cache counters; disabled clients report zeros.
+    #[must_use]
+    pub fn cache_stats(&self) -> RpcCacheStats {
+        self.cache
+            .as_ref()
+            .map_or_else(RpcCacheStats::default, RpcReadCache::stats)
+    }
+
+    /// Clear cached results without resetting cumulative hit/miss counters.
+    ///
+    /// Returns the number of entries removed, or zero when caching is disabled.
+    pub fn clear_cache(&self) -> usize {
+        self.cache.as_ref().map_or(0, RpcReadCache::clear)
+    }
+
     /// Call a JSON-RPC method and return its `result`, normalizing errors.
     pub fn call(&self, method: &str, params: Value) -> Result<Value> {
+        let cache_key = if matches!(
+            method,
+            "getNetwork" | "getLedgerEntries" | "getContractData"
+        ) {
+            Some(RpcCacheKey {
+                method: method.to_string(),
+                params: params.to_string(),
+            })
+        } else {
+            None
+        };
+        if let (Some(cache), Some(key)) = (&self.cache, &cache_key) {
+            if let Some(value) = cache.lookup(key) {
+                self.transport.clear_last_endpoint();
+                return Ok(value);
+            }
+        }
+
+        let request_id = json!(1);
         let request = json!({
             "jsonrpc": "2.0",
-            "id": 1,
+            "id": request_id.clone(),
             "method": method,
             "params": params,
         });
         let response = self.transport.send(&request)?;
+        let response_id = response.get("id");
+        if response_id != Some(&request_id) {
+            let reason = match response_id {
+                None => "is missing",
+                Some(Value::Null) => "is null",
+                Some(_) => "does not match the request",
+            };
+            return Err(ObservatoryError::from_rpc_error(RpcError::new(
+                RpcErrorKind::Protocol,
+                None,
+                format!("JSON-RPC response id {reason}"),
+            )));
+        }
         if let Some(error) = response.get("error") {
             let code = error.get("code").and_then(Value::as_i64);
             let message = error
@@ -532,10 +1019,14 @@ impl<T: Transport> RpcClient<T> {
                 RpcError::from_optional_code(code, format!("{method} failed: {message}")),
             ));
         }
-        response
+        let result = response
             .get("result")
             .cloned()
-            .ok_or_else(|| ObservatoryError::rpc(format!("{method} response had no result")))
+            .ok_or_else(|| ObservatoryError::rpc(format!("{method} response had no result")))?;
+        if let (Some(cache), Some(key)) = (&self.cache, cache_key) {
+            cache.insert(key, result.clone());
+        }
+        Ok(result)
     }
 
     /// Call a JSON-RPC method under a bounded [`RetryPolicy`].
@@ -549,7 +1040,19 @@ impl<T: Transport> RpcClient<T> {
         policy: &RetryPolicy,
         clock: &dyn Clock,
     ) -> Result<Value> {
-        retry_call(policy, clock, |_| self.call(method, params.clone()))
+        self.call_with_retry_and_jitter(method, params, policy, clock, &SystemJitter)
+    }
+
+    /// Call a JSON-RPC method with a caller-provided bounded jitter source.
+    pub fn call_with_retry_and_jitter(
+        &self,
+        method: &str,
+        params: Value,
+        policy: &RetryPolicy,
+        clock: &dyn Clock,
+        jitter: &dyn JitterSource,
+    ) -> Result<Value> {
+        retry_call_with_jitter(policy, clock, jitter, |_| self.call(method, params.clone()))
     }
 
     /// Fetch the latest ledger.
@@ -1312,6 +1815,324 @@ mod tests {
     }
 
     #[derive(Debug)]
+    struct ResponseTransport(Value);
+
+    impl Transport for ResponseTransport {
+        fn send(&self, request: &Value) -> Result<Value> {
+            assert_eq!(request.get("id"), Some(&json!(1)));
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn response_ids_must_match_the_integer_request_id_exactly() {
+        let endpoint = Endpoint::parse("https://example.org").unwrap();
+        let valid = RpcClient::new(
+            endpoint.clone(),
+            ResponseTransport(json!({ "jsonrpc": "2.0", "id": 1, "result": { "ok": true } })),
+        );
+        assert_eq!(
+            valid.call("getNetwork", json!({})).unwrap(),
+            json!({"ok": true})
+        );
+
+        for response in [
+            json!({ "jsonrpc": "2.0", "result": { "payload": "must not appear in error" } }),
+            json!({ "jsonrpc": "2.0", "id": null, "result": {} }),
+            json!({ "jsonrpc": "2.0", "id": "1", "result": {} }),
+            json!({ "jsonrpc": "2.0", "id": 2, "result": {} }),
+        ] {
+            let client = RpcClient::new(endpoint.clone(), ResponseTransport(response));
+            let error = client.call("getNetwork", json!({})).unwrap_err();
+            let rpc_error = error.rpc_error().expect("typed RPC protocol error");
+            assert_eq!(rpc_error.kind(), RpcErrorKind::Protocol);
+            assert!(!is_retryable(&error));
+            assert!(!rpc_error.message().contains("must not appear"));
+        }
+    }
+
+    #[derive(Debug)]
+    struct OneShotTransport {
+        response: RefCell<Option<Result<Value>>>,
+        calls: std::cell::Cell<usize>,
+    }
+
+    impl OneShotTransport {
+        fn new(response: Result<Value>) -> Self {
+            OneShotTransport {
+                response: RefCell::new(Some(response)),
+                calls: std::cell::Cell::new(0),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.get()
+        }
+    }
+
+    impl Transport for OneShotTransport {
+        fn send(&self, _request: &Value) -> Result<Value> {
+            self.calls.set(self.calls.get() + 1);
+            self.response
+                .borrow_mut()
+                .take()
+                .expect("one-shot transport called once")
+        }
+    }
+
+    #[test]
+    fn failover_uses_ordered_endpoints_for_retryable_failures() {
+        let primary = Endpoint::parse("https://primary.example.org").unwrap();
+        let secondary = Endpoint::parse("https://secondary.example.org").unwrap();
+        let tertiary =
+            Endpoint::parse("https://tertiary.example.org/rpc?token=must-not-be-reported").unwrap();
+        let first = OneShotTransport::new(Err(ObservatoryError::rpc("connection reset")));
+        let second = OneShotTransport::new(Ok(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": { "code": -32000, "message": "provider unavailable" }
+        })));
+        let third = OneShotTransport::new(Ok(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "passphrase": "testnet" }
+        })));
+        let transport = FailoverTransport::new(vec![
+            (primary.clone(), first),
+            (secondary, second),
+            (tertiary.clone(), third),
+        ])
+        .unwrap();
+        let client = RpcClient::new(primary, transport);
+
+        assert_eq!(
+            client.call("getNetwork", json!({})).unwrap()["passphrase"],
+            "testnet"
+        );
+        assert_eq!(
+            client.last_endpoint().as_deref(),
+            Some("https://tertiary.example.org:443")
+        );
+        assert_eq!(client.transport.endpoints[0].1.calls(), 1);
+        assert_eq!(client.transport.endpoints[1].1.calls(), 1);
+        assert_eq!(client.transport.endpoints[2].1.calls(), 1);
+    }
+
+    #[test]
+    fn failover_stops_on_non_retryable_failures() {
+        let primary = Endpoint::parse("https://primary.example.org").unwrap();
+        let secondary = Endpoint::parse("https://secondary.example.org").unwrap();
+        let first = OneShotTransport::new(Ok(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": { "code": -32602, "message": "invalid params" }
+        })));
+        let second = OneShotTransport::new(Ok(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {}
+        })));
+        let transport =
+            FailoverTransport::new(vec![(primary.clone(), first), (secondary, second)]).unwrap();
+        let client = RpcClient::new(primary, transport);
+
+        let error = client.call("getNetwork", json!({})).unwrap_err();
+        assert_eq!(
+            error.rpc_error().map(RpcError::kind),
+            Some(RpcErrorKind::InvalidParams)
+        );
+        assert_eq!(client.transport.endpoints[0].1.calls(), 1);
+        assert_eq!(client.transport.endpoints[1].1.calls(), 0);
+    }
+
+    #[test]
+    fn failover_exhaustion_reports_all_hosts_without_provider_payloads() {
+        let primary = Endpoint::parse("https://primary.example.org").unwrap();
+        let secondary = Endpoint::parse("https://secondary.example.org").unwrap();
+        let transport = FailoverTransport::new(vec![
+            (
+                primary,
+                OneShotTransport::new(Err(ObservatoryError::rpc(
+                    "connection failed with secret=do-not-echo",
+                ))),
+            ),
+            (
+                secondary,
+                OneShotTransport::new(Ok(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "error": { "code": -32001, "message": "private provider detail" }
+                }))),
+            ),
+        ])
+        .unwrap();
+        let client = RpcClient::new(
+            Endpoint::parse("https://primary.example.org").unwrap(),
+            transport,
+        );
+
+        let error = client.call("getNetwork", json!({})).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("primary.example.org"));
+        assert!(message.contains("secondary.example.org"));
+        assert!(message.contains("transport"));
+        assert!(message.contains("server"));
+        assert!(!message.contains("do-not-echo"));
+        assert!(!message.contains("private provider detail"));
+    }
+
+    #[derive(Debug, Default)]
+    struct TestCacheClock(Mutex<Duration>);
+
+    impl TestCacheClock {
+        fn advance(&self, duration: Duration) {
+            let mut now = self.0.lock().expect("test cache clock lock poisoned");
+            *now = now.saturating_add(duration);
+        }
+    }
+
+    impl CacheClock for TestCacheClock {
+        fn now(&self) -> Duration {
+            *self.0.lock().expect("test cache clock lock poisoned")
+        }
+    }
+
+    #[test]
+    fn caches_successful_network_info_until_ttl_and_supports_invalidation() {
+        let clock = Arc::new(TestCacheClock::default());
+        let transport = MockTransport::new().with_sequence(
+            "getNetwork",
+            vec![
+                json!({ "passphrase": "first" }),
+                json!({ "passphrase": "second" }),
+            ],
+        );
+        let client = RpcClient::new(Endpoint::parse("https://example.org").unwrap(), transport)
+            .with_cache_config_and_clock(
+                RpcCacheConfig::new(Duration::from_secs(5), 2).unwrap(),
+                clock.clone(),
+            );
+
+        assert_eq!(
+            client.call("getNetwork", json!({})).unwrap()["passphrase"],
+            "first"
+        );
+        assert_eq!(
+            client.call("getNetwork", json!({})).unwrap()["passphrase"],
+            "first"
+        );
+        clock.advance(Duration::from_secs(5));
+        assert_eq!(
+            client.call("getNetwork", json!({})).unwrap()["passphrase"],
+            "second"
+        );
+        assert_eq!(
+            client.cache_stats(),
+            RpcCacheStats {
+                hits: 1,
+                misses: 2,
+                entries: 1,
+                evictions: 0,
+            }
+        );
+        assert_eq!(client.clear_cache(), 1);
+        assert_eq!(client.cache_stats().entries, 0);
+    }
+
+    #[test]
+    fn cache_keys_include_all_parameters_and_capacity_eviction_is_bounded() {
+        let transport =
+            MockTransport::new().with_result("getLedgerEntries", json!({ "entries": [] }));
+        let client = RpcClient::new(Endpoint::parse("https://example.org").unwrap(), transport)
+            .with_cache_config_and_clock(
+                RpcCacheConfig::new(Duration::from_secs(30), 1).unwrap(),
+                Arc::new(TestCacheClock::default()),
+            );
+
+        for key in ["key-a", "key-b", "key-a"] {
+            client
+                .call("getLedgerEntries", json!({ "keys": [key] }))
+                .unwrap();
+        }
+        assert_eq!(
+            client.cache_stats(),
+            RpcCacheStats {
+                hits: 0,
+                misses: 3,
+                entries: 1,
+                evictions: 2,
+            }
+        );
+        assert_eq!(client.transport.calls().len(), 3);
+    }
+
+    #[test]
+    fn caches_contract_data_results_when_enabled() {
+        let transport =
+            MockTransport::new().with_result("getContractData", json!({ "xdr": "encoded-entry" }));
+        let client = RpcClient::new(Endpoint::parse("https://example.org").unwrap(), transport)
+            .with_cache_config_and_clock(
+                RpcCacheConfig::new(Duration::from_secs(30), 2).unwrap(),
+                Arc::new(TestCacheClock::default()),
+            );
+        let params = json!({
+            "contractId": "C...",
+            "key": "AAAA",
+            "durability": "persistent"
+        });
+
+        assert_eq!(
+            client.call("getContractData", params.clone()).unwrap()["xdr"],
+            "encoded-entry"
+        );
+        assert_eq!(
+            client.call("getContractData", params).unwrap()["xdr"],
+            "encoded-entry"
+        );
+        assert_eq!(client.cache_stats().hits, 1);
+        assert_eq!(client.transport.calls().len(), 1);
+    }
+
+    #[test]
+    fn cache_never_stores_rpc_errors_or_unselected_methods() {
+        let transport = MockTransport::new()
+            .with_error("getNetwork", -32000, "temporarily unavailable")
+            .with_result("getLatestLedger", json!({ "sequence": 7 }));
+        let client = RpcClient::new(Endpoint::parse("https://example.org").unwrap(), transport)
+            .with_cache_config_and_clock(
+                RpcCacheConfig::new(Duration::from_secs(30), 2).unwrap(),
+                Arc::new(TestCacheClock::default()),
+            );
+
+        for _ in 0..2 {
+            assert!(client.call("getNetwork", json!({})).is_err());
+            assert!(client.call("getLatestLedger", json!({})).is_ok());
+        }
+        assert_eq!(
+            client.cache_stats(),
+            RpcCacheStats {
+                hits: 0,
+                misses: 2,
+                entries: 0,
+                evictions: 0,
+            }
+        );
+        assert_eq!(client.transport.calls().len(), 4);
+    }
+
+    #[test]
+    fn read_cache_is_disabled_for_clients_without_explicit_configuration() {
+        let transport =
+            MockTransport::new().with_result("getNetwork", json!({ "passphrase": "testnet" }));
+        let client = RpcClient::new(Endpoint::parse("https://example.org").unwrap(), transport);
+        for _ in 0..2 {
+            client.call("getNetwork", json!({})).unwrap();
+        }
+        assert_eq!(client.cache_stats(), RpcCacheStats::default());
+        assert_eq!(client.transport.calls().len(), 2);
+    }
+
+    #[derive(Debug)]
     struct RecordingClock(std::cell::RefCell<Vec<Duration>>);
 
     impl RecordingClock {
@@ -1393,6 +2214,74 @@ mod tests {
         assert_eq!(policy.delay_for(3), Duration::from_millis(350));
         assert_eq!(policy.delay_for(4), Duration::from_millis(350));
         assert_eq!(policy.delay_for(u32::MAX), Duration::from_millis(350));
+    }
+
+    #[derive(Debug)]
+    struct SeededJitter(std::cell::Cell<u64>);
+
+    impl JitterSource for SeededJitter {
+        fn sample(&self, max_delay: Duration) -> Duration {
+            let mut value = self.0.get().wrapping_add(0x9E37_79B9_7F4A_7C15);
+            value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            value ^= value >> 31;
+            self.0.set(value);
+            let upper = max_delay.as_nanos().min(u64::MAX as u128) as u64;
+            let nanos = if upper == u64::MAX {
+                value
+            } else {
+                value % (upper + 1)
+            };
+            Duration::from_nanos(nanos)
+        }
+    }
+
+    #[derive(Debug)]
+    struct OversizedJitter;
+
+    impl JitterSource for OversizedJitter {
+        fn sample(&self, _max_delay: Duration) -> Duration {
+            Duration::MAX
+        }
+    }
+
+    #[test]
+    fn retry_jitter_is_opt_in_seedable_and_bounded_by_exponential_delay() {
+        let deterministic =
+            RetryPolicy::new(4, Duration::from_millis(10), Duration::from_millis(50)).unwrap();
+        let jittered = deterministic.with_jitter();
+        assert!(!deterministic.jitter_enabled());
+        assert!(jittered.jitter_enabled());
+        assert_eq!(deterministic.delay_for(3), Duration::from_millis(40));
+
+        let first = jittered.delay_for_with_jitter(3, &SeededJitter(std::cell::Cell::new(1)));
+        let same_seed = jittered.delay_for_with_jitter(3, &SeededJitter(std::cell::Cell::new(1)));
+        let other_seed = jittered.delay_for_with_jitter(3, &SeededJitter(std::cell::Cell::new(2)));
+        assert_eq!(first, same_seed);
+        assert_ne!(first, other_seed);
+        assert!(first <= deterministic.delay_for(3));
+        assert!(other_seed <= deterministic.delay_for(3));
+        assert_eq!(
+            jittered.delay_for_with_jitter(3, &OversizedJitter),
+            deterministic.delay_for(3)
+        );
+
+        let clock = RecordingClock::new();
+        let result = retry_call_with_jitter(
+            &jittered,
+            &clock,
+            &SeededJitter(std::cell::Cell::new(3)),
+            |attempt| {
+                if attempt == 1 {
+                    Err(transport_failure())
+                } else {
+                    Ok("ok")
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(result, "ok");
+        assert!(clock.sleeps()[0] <= deterministic.delay_for(1));
     }
 
     #[test]

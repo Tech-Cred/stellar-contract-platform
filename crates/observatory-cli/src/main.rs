@@ -1851,7 +1851,7 @@ fn rpc_transport_description() -> &'static str {
 enum CliTransport {
     Fixture(MockTransport),
     #[cfg(feature = "live")]
-    Live(observatory_rpc::HttpTransport),
+    Live(observatory_rpc::FailoverTransport<observatory_rpc::HttpTransport>),
 }
 
 impl Transport for CliTransport {
@@ -1860,6 +1860,22 @@ impl Transport for CliTransport {
             CliTransport::Fixture(transport) => transport.send(request),
             #[cfg(feature = "live")]
             CliTransport::Live(transport) => transport.send(request),
+        }
+    }
+
+    fn last_endpoint(&self) -> Option<&Endpoint> {
+        match self {
+            CliTransport::Fixture(_) => None,
+            #[cfg(feature = "live")]
+            CliTransport::Live(transport) => transport.last_endpoint(),
+        }
+    }
+
+    fn clear_last_endpoint(&self) {
+        match self {
+            CliTransport::Fixture(_) => {}
+            #[cfg(feature = "live")]
+            CliTransport::Live(transport) => transport.clear_last_endpoint(),
         }
     }
 }
@@ -1882,9 +1898,22 @@ fn rpc_client(
         let _ = Endpoint::parse(url)?;
     }
     if let Some(path) = fixture {
-        return fixture_client(path);
+        return with_rpc_cache(fixture_client(path)?, project);
     }
-    rpc_client_live(project, profile, rpc_url, network)
+    with_rpc_cache(
+        rpc_client_live(project, profile, rpc_url, network)?,
+        project,
+    )
+}
+
+fn with_rpc_cache<T: Transport>(
+    client: RpcClient<T>,
+    project: &observatory_platform::ProjectConfig,
+) -> Result<RpcClient<T>> {
+    Ok(match project.rpc_cache_config()? {
+        Some(config) => client.with_cache_config(config),
+        None => client,
+    })
 }
 
 #[cfg(feature = "live")]
@@ -1894,25 +1923,38 @@ fn rpc_client_live(
     rpc_url: Option<&str>,
     network: &str,
 ) -> Result<RpcClient<CliTransport>> {
-    let endpoint = if let Some(url) = rpc_url {
-        Endpoint::parse(url)?
-    } else if let Some(url) = project.rpc_endpoint_for(profile)? {
-        Endpoint::parse(url)?
+    let endpoints = if let Some(url) = rpc_url {
+        vec![Endpoint::parse(url)?]
+    } else if let Some(urls) = project.rpc_endpoints_for(profile)? {
+        urls.into_iter()
+            .map(Endpoint::parse)
+            .collect::<Result<Vec<_>>>()?
     } else {
         let network: Network = network.parse()?;
-        Endpoint::parse(network.default_rpc_url())?
+        vec![Endpoint::parse(network.default_rpc_url())?]
     };
-    let policy = if endpoint.is_loopback() {
-        observatory_rpc::SsrfPolicy::local()
-    } else {
-        observatory_rpc::SsrfPolicy::strict()
-    };
-    endpoint.validate_ssrf(&policy)?;
-    let transport = observatory_rpc::HttpTransport::with_timeouts(
-        endpoint.clone(),
-        project.rpc_timeouts()?,
-        project.rpc_max_response_bytes()?,
-    )?;
+    let timeouts = project.rpc_timeouts()?;
+    let max_response_bytes = project.rpc_max_response_bytes()?;
+    let mut transports = Vec::with_capacity(endpoints.len());
+    for endpoint in endpoints {
+        let policy = if endpoint.is_loopback() {
+            observatory_rpc::SsrfPolicy::local()
+        } else {
+            observatory_rpc::SsrfPolicy::strict()
+        };
+        endpoint.validate_ssrf(&policy)?;
+        let transport = observatory_rpc::HttpTransport::with_timeouts(
+            endpoint.clone(),
+            timeouts,
+            max_response_bytes,
+        )?;
+        transports.push((endpoint, transport));
+    }
+    let endpoint = transports
+        .first()
+        .map(|(endpoint, _)| endpoint.clone())
+        .ok_or_else(|| ObservatoryError::invalid("RPC endpoint list must not be empty"))?;
+    let transport = observatory_rpc::FailoverTransport::new(transports)?;
     Ok(RpcClient::new(endpoint, CliTransport::Live(transport)))
 }
 
@@ -2517,11 +2559,22 @@ fn print_config(config: &observatory_platform::ResolvedConfig) {
         config.rpc.endpoint.as_deref().unwrap_or("<none>")
     );
     println!(
+        "rpc.endpoints: {}",
+        if config.rpc.endpoints.is_empty() {
+            "<none>".to_string()
+        } else {
+            config.rpc.endpoints.join(", ")
+        }
+    );
+    println!(
         "rpc.connect_timeout_secs: {}",
         config.rpc.connect_timeout_secs
     );
     println!("rpc.read_timeout_secs: {}", config.rpc.read_timeout_secs);
     println!("rpc.max_response_bytes: {}", config.rpc.max_response_bytes);
+    println!("rpc.cache.enabled: {}", config.rpc.cache_enabled);
+    println!("rpc.cache.ttl_secs: {}", config.rpc.cache_ttl_secs);
+    println!("rpc.cache.max_entries: {}", config.rpc.cache_max_entries);
     println!("api.require_auth: {}", config.api.require_auth);
     println!(
         "api.rate_limit: {}/{}s",

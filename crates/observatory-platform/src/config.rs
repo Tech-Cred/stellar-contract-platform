@@ -516,6 +516,11 @@ pub struct NetworkProfile {
     /// Overrides `rpc.endpoint` when the profile is selected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
+    /// Ordered failover endpoints, with the primary endpoint first.
+    ///
+    /// This cannot be combined with `endpoint`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoints: Option<Vec<String>>,
     /// Overrides `analysis.compatibility.policy` when the profile is selected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<String>,
@@ -526,6 +531,21 @@ impl NetworkProfile {
     pub fn validate(&self) -> Result<()> {
         if let Some(endpoint) = &self.endpoint {
             let _ = observatory_rpc::Endpoint::parse(endpoint)?;
+        }
+        if let Some(endpoints) = &self.endpoints {
+            if self.endpoint.is_some() {
+                return Err(ObservatoryError::invalid(
+                    "profile `endpoint` and `endpoints` cannot both be set",
+                ));
+            }
+            if endpoints.is_empty() {
+                return Err(ObservatoryError::invalid(
+                    "profile `endpoints` must contain at least one endpoint",
+                ));
+            }
+            for endpoint in endpoints {
+                let _ = observatory_rpc::Endpoint::parse(endpoint)?;
+            }
         }
         if let Some(policy) = &self.policy {
             match policy.as_str() {
@@ -776,6 +796,46 @@ mod tests {
             config.rpc_endpoint_for(None).unwrap(),
             Some("https://base.example.org")
         );
+    }
+
+    #[test]
+    fn profile_endpoint_lists_preserve_order_and_reject_ambiguous_values() {
+        let config = crate::ProjectConfig::parse(
+            "rpc:\n  endpoint: https://base.example.org\n\
+             profiles:\n  testnet:\n    endpoints:\n      - https://primary.example.org\n      - https://backup.example.org\n",
+            crate::ConfigFormat::Yaml,
+        )
+        .unwrap();
+        assert_eq!(
+            config.rpc_endpoints_for(Some("testnet")).unwrap(),
+            Some(vec![
+                "https://primary.example.org",
+                "https://backup.example.org"
+            ])
+        );
+        assert_eq!(
+            config.rpc_endpoint_for(Some("testnet")).unwrap(),
+            Some("https://primary.example.org")
+        );
+        assert_eq!(
+            config
+                .resolved(Some("testnet"), None)
+                .unwrap()
+                .rpc
+                .endpoints,
+            vec!["https://primary.example.org", "https://backup.example.org"]
+        );
+
+        for yaml in [
+            "profiles:\n  testnet:\n    endpoints: []\n",
+            "profiles:\n  testnet:\n    endpoint: https://one.example.org\n    endpoints:\n      - https://two.example.org\n",
+            "profiles:\n  testnet:\n    endpoints:\n      - http://rpc.example.org\n",
+        ] {
+            assert!(
+                crate::ProjectConfig::parse(yaml, crate::ConfigFormat::Yaml).is_err(),
+                "{yaml}"
+            );
+        }
     }
 
     #[test]

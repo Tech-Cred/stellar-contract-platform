@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use observatory_core::{Network, ObservatoryError, Result};
 use serde::{Deserialize, Serialize};
@@ -199,6 +200,42 @@ pub struct RpcSection {
     /// Maximum RPC response body size in bytes; defaults to 8 MiB.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_response_bytes: Option<usize>,
+    /// Optional read-only response cache; disabled by default.
+    #[serde(default)]
+    pub cache: RpcCacheSection,
+}
+
+/// Read-only RPC cache configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RpcCacheSection {
+    /// Whether successful read results should be cached.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Cache lifetime in seconds.
+    #[serde(default = "default_rpc_cache_ttl_secs")]
+    pub ttl_secs: u64,
+    /// Maximum number of entries retained.
+    #[serde(default = "default_rpc_cache_capacity")]
+    pub max_entries: usize,
+}
+
+impl Default for RpcCacheSection {
+    fn default() -> Self {
+        RpcCacheSection {
+            enabled: false,
+            ttl_secs: default_rpc_cache_ttl_secs(),
+            max_entries: default_rpc_cache_capacity(),
+        }
+    }
+}
+
+fn default_rpc_cache_ttl_secs() -> u64 {
+    observatory_rpc::DEFAULT_RPC_CACHE_TTL.as_secs()
+}
+
+fn default_rpc_cache_capacity() -> usize {
+    observatory_rpc::DEFAULT_RPC_CACHE_CAPACITY
 }
 
 /// API/platform defaults.
@@ -384,12 +421,20 @@ pub struct ResolvedAnalysis {
 pub struct ResolvedRpc {
     /// Effective endpoint with any credential material redacted.
     pub endpoint: Option<String>,
+    /// Ordered failover endpoints with any credential material redacted.
+    pub endpoints: Vec<String>,
     /// Effective connect timeout in seconds.
     pub connect_timeout_secs: u64,
     /// Effective read timeout in seconds.
     pub read_timeout_secs: u64,
     /// Effective maximum response body size in bytes.
     pub max_response_bytes: usize,
+    /// Whether successful read caching is enabled.
+    pub cache_enabled: bool,
+    /// Configured read-cache lifetime in seconds.
+    pub cache_ttl_secs: u64,
+    /// Configured maximum number of read-cache entries.
+    pub cache_max_entries: usize,
 }
 
 /// Effective CORS policy in the resolved configuration view.
@@ -626,6 +671,7 @@ impl ProjectConfig {
         if let Some(endpoint) = &self.rpc.endpoint {
             let _ = observatory_rpc::Endpoint::parse(endpoint)?;
         }
+        self.rpc_cache_config()?;
         self.rpc_timeouts()?;
         self.rpc_max_response_bytes()?;
         self.trusted_proxies().validate()?;
@@ -698,10 +744,26 @@ impl ProjectConfig {
 
     /// Resolve the RPC endpoint, applying a selected profile override.
     pub fn rpc_endpoint_for(&self, profile: Option<&str>) -> Result<Option<&str>> {
-        match self.selected_profile(profile)? {
-            Some(profile) if profile.endpoint.is_some() => Ok(profile.endpoint.as_deref()),
-            _ => Ok(self.rpc.endpoint.as_deref()),
+        Ok(self
+            .rpc_endpoints_for(profile)?
+            .and_then(|endpoints| endpoints.into_iter().next()))
+    }
+
+    /// Resolve ordered RPC endpoints, applying the selected profile override.
+    ///
+    /// Profile endpoint lists take precedence over the legacy single endpoint.
+    /// The base `rpc.endpoint` remains the fallback when the profile does not
+    /// define either form.
+    pub fn rpc_endpoints_for(&self, profile: Option<&str>) -> Result<Option<Vec<&str>>> {
+        if let Some(profile) = self.selected_profile(profile)? {
+            if let Some(endpoints) = &profile.endpoints {
+                return Ok(Some(endpoints.iter().map(String::as_str).collect()));
+            }
+            if let Some(endpoint) = profile.endpoint.as_deref() {
+                return Ok(Some(vec![endpoint]));
+            }
         }
+        Ok(self.rpc.endpoint.as_deref().map(|endpoint| vec![endpoint]))
     }
 
     /// Resolve RPC connect and read timeouts.
@@ -736,6 +798,15 @@ impl ProjectConfig {
             ));
         }
         Ok(limit)
+    }
+
+    /// Resolve the optional cache settings, validating limits even when disabled.
+    pub fn rpc_cache_config(&self) -> Result<Option<observatory_rpc::RpcCacheConfig>> {
+        let config = observatory_rpc::RpcCacheConfig::new(
+            Duration::from_secs(self.rpc.cache.ttl_secs),
+            self.rpc.cache.max_entries,
+        )?;
+        Ok(self.rpc.cache.enabled.then_some(config))
     }
 
     /// Resolve the CORS policy.
@@ -852,9 +923,13 @@ impl ProjectConfig {
         config_path: Option<&Path>,
     ) -> Result<ResolvedConfig> {
         let policy = self.policy_name_for(profile)?.to_string();
-        let endpoint = self
-            .rpc_endpoint_for(profile)?
-            .map(observatory_core::error::redact_secrets);
+        let endpoints: Vec<String> = self
+            .rpc_endpoints_for(profile)?
+            .unwrap_or_default()
+            .into_iter()
+            .map(observatory_core::error::redact_secrets)
+            .collect();
+        let endpoint = endpoints.first().cloned();
         let timeouts = self.rpc_timeouts()?;
         let cors = self.cors();
         let allowed_methods = cors.methods();
@@ -872,9 +947,13 @@ impl ProjectConfig {
             },
             rpc: ResolvedRpc {
                 endpoint,
+                endpoints,
                 connect_timeout_secs: timeouts.connect.as_secs(),
                 read_timeout_secs: timeouts.read.as_secs(),
                 max_response_bytes: self.rpc_max_response_bytes()?,
+                cache_enabled: self.rpc.cache.enabled,
+                cache_ttl_secs: self.rpc.cache.ttl_secs,
+                cache_max_entries: self.rpc.cache.max_entries,
             },
             api: ResolvedApi {
                 require_auth: self.api.require_auth,
@@ -1041,6 +1120,32 @@ mod tests {
             config.ci.failure_statuses().unwrap(),
             ["ERROR", "MISMATCH"].map(str::to_string).into()
         );
+    }
+
+    #[test]
+    fn rpc_read_cache_is_disabled_by_default_and_validates_enabled_limits() {
+        let defaults = ProjectConfig::default();
+        assert!(defaults.rpc_cache_config().unwrap().is_none());
+        assert!(!defaults.resolved(None, None).unwrap().rpc.cache_enabled);
+
+        let configured = ProjectConfig::parse(
+            "rpc:\n  cache:\n    enabled: true\n    ttl_secs: 15\n    max_entries: 8\n",
+            ConfigFormat::Yaml,
+        )
+        .unwrap();
+        let cache = configured.rpc_cache_config().unwrap().unwrap();
+        assert_eq!(cache.ttl(), Duration::from_secs(15));
+        assert_eq!(cache.capacity(), 8);
+
+        for yaml in [
+            "rpc:\n  cache:\n    ttl_secs: 0\n",
+            "rpc:\n  cache:\n    max_entries: 0\n",
+        ] {
+            assert!(
+                ProjectConfig::parse(yaml, ConfigFormat::Yaml).is_err(),
+                "{yaml}"
+            );
+        }
     }
 
     #[test]
