@@ -55,6 +55,8 @@
 //! shape of events, while a fixture contains concrete emitted events. This crate
 //! handles the latter.
 
+use std::collections::BTreeMap;
+
 use observatory_core::limits::{MAX_EVENTS, MAX_EVENT_FILE_BYTES, MAX_EVENT_XDR_BYTES};
 use observatory_core::{ObservatoryError, Result};
 use serde::{Deserialize, Serialize};
@@ -86,6 +88,17 @@ pub struct EventRecord {
     pub raw_data: String,
 }
 
+/// A deterministic event count grouped by contract and event type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventGroupSummary {
+    /// Contract id, or `None` when the event has no contract context.
+    pub contract_id: Option<String>,
+    /// Normalized lowercase event type.
+    pub event_type: String,
+    /// Number of matching events in this group.
+    pub count: usize,
+}
+
 struct RawScValXdr {
     topics: Vec<String>,
     data: String,
@@ -99,7 +112,7 @@ struct RawScValXdr {
 /// - `index<N>=<text>` matches the topic at 0-based position `N` exactly,
 /// - any other text is a case-sensitive substring match against extracted topic
 ///   text or rendered topics (the original behavior).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TopicFilter {
     /// Substring match against extracted topic text or rendered topics.
     Substring(String),
@@ -205,8 +218,8 @@ fn topic_text_at(event: &EventRecord, index: usize) -> Option<String> {
 
 /// A filter over a set of events.
 ///
-/// Filters are applied in a fixed order: contract, then type, then ledger
-/// range, then topic, then limit. Each filter that is `None` is a no-op.
+/// Diagnostic exclusion is applied first, followed by contract, type, ledger
+/// range, topic, and limit. Each optional filter that is `None` is a no-op.
 ///
 /// The ledger range is inclusive on both ends. Events without a ledger
 /// sequence (raw `ContractEvent` inputs) are excluded when either bound is
@@ -218,7 +231,9 @@ fn topic_text_at(event: &EventRecord, index: usize) -> Option<String> {
 /// events without a contract id (including diagnostic events emitted outside a
 /// contract) never match it. The type filter is case-insensitive, so
 /// `type = diagnostic` selects diagnostic events regardless of contract.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// Set [`EventFilter::exclude_diagnostic`] to omit diagnostic events entirely.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct EventFilter {
     /// Only keep events for this contract id.
     pub contract: Option<String>,
@@ -226,6 +241,8 @@ pub struct EventFilter {
     pub topic: Option<TopicFilter>,
     /// Only keep events of this type.
     pub event_type: Option<String>,
+    /// Exclude diagnostic events.
+    pub exclude_diagnostic: bool,
     /// Inclusive lower bound on ledger sequence.
     pub from_ledger: Option<u32>,
     /// Inclusive upper bound on ledger sequence.
@@ -371,6 +388,25 @@ pub fn parse_rpc_events(result: &Value) -> Result<Vec<EventRecord>> {
     events.iter().map(parse_rpc_event).collect()
 }
 
+/// Count events by contract id and normalized event type in stable order.
+#[must_use]
+pub fn summarize(events: &[EventRecord]) -> Vec<EventGroupSummary> {
+    let mut counts = BTreeMap::<(Option<String>, String), usize>::new();
+    for event in events {
+        *counts
+            .entry((event.contract_id.clone(), event.event_type.clone()))
+            .or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .map(|((contract_id, event_type), count)| EventGroupSummary {
+            contract_id,
+            event_type,
+            count,
+        })
+        .collect()
+}
+
 fn decode_rpc_scval(value: &Value) -> Result<(ScVal, String)> {
     let encoded = value
         .as_str()
@@ -383,6 +419,7 @@ fn decode_rpc_scval(value: &Value) -> Result<(ScVal, String)> {
 pub fn filter(events: &[EventRecord], filter: &EventFilter) -> Vec<EventRecord> {
     let mut out: Vec<EventRecord> = events
         .iter()
+        .filter(|event| !filter.exclude_diagnostic || event.event_type != "diagnostic")
         .filter(|event| {
             filter
                 .contract
@@ -709,6 +746,51 @@ mod tests {
     }
 
     #[test]
+    fn summarizes_event_counts_deterministically() {
+        let value = json!([
+            { "contractId": "CBBB", "type": "contract", "topics": [], "data": null },
+            { "contractId": "CAAA", "type": "contract", "topics": [], "data": null },
+            { "type": "diagnostic", "topics": [], "data": null },
+            { "contractId": "CAAA", "type": "diagnostic", "topics": [], "data": null },
+            { "contractId": "CAAA", "type": "contract", "topics": [], "data": null }
+        ]);
+        let events = parse_events(&value).unwrap();
+        let summary = summarize(&events);
+        assert_eq!(
+            summary,
+            vec![
+                EventGroupSummary {
+                    contract_id: None,
+                    event_type: "diagnostic".to_string(),
+                    count: 1,
+                },
+                EventGroupSummary {
+                    contract_id: Some("CAAA".to_string()),
+                    event_type: "contract".to_string(),
+                    count: 2,
+                },
+                EventGroupSummary {
+                    contract_id: Some("CAAA".to_string()),
+                    event_type: "diagnostic".to_string(),
+                    count: 1,
+                },
+                EventGroupSummary {
+                    contract_id: Some("CBBB".to_string()),
+                    event_type: "contract".to_string(),
+                    count: 1,
+                },
+            ]
+        );
+        let reversed = events.iter().cloned().rev().collect::<Vec<_>>();
+        assert_eq!(summarize(&reversed), summary);
+        assert_eq!(
+            summary.iter().map(|group| group.count).sum::<usize>(),
+            events.len()
+        );
+        assert!(summarize(&[]).is_empty());
+    }
+
+    #[test]
     fn accepts_bare_array() {
         let value = json!([{ "type": "contract", "topics": [], "data": null }]);
         assert_eq!(parse_events(&value).unwrap().len(), 1);
@@ -764,6 +846,21 @@ mod tests {
     fn filters_diagnostic_events_predictably() {
         let events = parse_events(&mixed_event_fixture()).unwrap();
 
+        let without_diagnostics = filter(
+            &events,
+            &EventFilter {
+                exclude_diagnostic: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            without_diagnostics
+                .iter()
+                .map(|event| event.event_type.as_str())
+                .collect::<Vec<_>>(),
+            vec!["contract", "system"]
+        );
+
         let diagnostics = filter(
             &events,
             &EventFilter {
@@ -810,6 +907,34 @@ mod tests {
         );
         assert_eq!(combined.len(), 1);
         assert_eq!(combined[0].topic_symbols, vec!["fn_call"]);
+
+        let composed = filter(
+            &events,
+            &EventFilter {
+                contract: Some("CAAA".to_string()),
+                event_type: Some("diagnostic".to_string()),
+                exclude_diagnostic: true,
+                ..Default::default()
+            },
+        );
+        assert!(composed.is_empty());
+    }
+
+    #[test]
+    fn event_filter_deserialization_defaults_new_and_omitted_fields() {
+        let filter: EventFilter = serde_json::from_value(json!({
+            "event_type": "contract"
+        }))
+        .unwrap();
+        assert_eq!(filter.event_type.as_deref(), Some("contract"));
+        assert!(!filter.exclude_diagnostic);
+        assert_eq!(
+            filter,
+            EventFilter {
+                event_type: Some("contract".to_string()),
+                ..Default::default()
+            }
+        );
     }
 
     #[test]
@@ -1230,6 +1355,7 @@ mod tests {
                     ),
                     topic: Some(TopicFilter::parse("transfer").unwrap()),
                     event_type: Some("contract".into()),
+                    exclude_diagnostic: false,
                     from_ledger: None,
                     to_ledger: None,
                     limit: Some(10),

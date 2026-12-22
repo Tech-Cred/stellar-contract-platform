@@ -282,14 +282,17 @@ Fixture-backed event query. Body:
   "contract": "C...",
   "topic": "transfer",
   "type": "contract",
+  "exclude_diagnostic": false,
   "limit": 100
 }
 ```
 
 `fixture` accepts the same shapes as the CLI (an array, an object with an
 `events` array, a raw event object, or a base64 `ContractEvent`). Filters are
-applied in the order contract, type, topic, then limit. `limit` defaults to 100
-and is bounded to 1000. Malformed fixtures return a structured `400`.
+applied in the order contract, type, topic, then limit. Set
+`exclude_diagnostic` to omit diagnostic events; it defaults to `false`.
+`limit` defaults to 100 and is bounded to 1000. Malformed fixtures return a
+structured `400`.
 
 ### `POST /api/v1/contracts/verify`
 Verifies a local WASM artifact against the deployed executable hash using the

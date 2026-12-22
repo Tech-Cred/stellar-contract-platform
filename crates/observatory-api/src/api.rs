@@ -1125,11 +1125,12 @@ impl Api {
                 }
                 let events = self
                     .observatory
-                    .events_filtered(
+                    .events_filtered_with_options(
                         &body.fixture,
                         body.contract.as_deref(),
                         body.topic.as_deref(),
                         body.event_type.as_deref(),
+                        body.exclude_diagnostic,
                         Some(limit),
                     )
                     .map_err(ApiError::from)?;
@@ -2449,6 +2450,7 @@ mod tests {
             "events": [
                 { "contractId": "CAAA", "type": "contract", "topics": [], "data": null },
                 { "type": "system", "topics": [], "data": null },
+                { "contractId": "CAAA", "type": "diagnostic", "topics": [], "data": null },
                 { "contractId": "CBBB", "type": "contract", "topics": [], "data": null }
             ]
         })
@@ -2467,7 +2469,7 @@ mod tests {
         let response = api.handle(&request, "ip", 0);
         assert_eq!(response.status, 200);
         let body: Value = serde_json::from_slice(&response.body).unwrap();
-        assert_eq!(body["data"].as_array().unwrap().len(), 3);
+        assert_eq!(body["data"].as_array().unwrap().len(), 4);
 
         let filtered = with_key(
             post(
@@ -2488,6 +2490,21 @@ mod tests {
         );
         let body: Value = serde_json::from_slice(&api.handle(&limited, "ip", 0).body).unwrap();
         assert_eq!(body["data"].as_array().unwrap().len(), 2);
+
+        let excluded = with_key(
+            post(
+                "/api/v1/contracts/events",
+                serde_json::json!({ "fixture": events_fixture(), "exclude_diagnostic": true }),
+            ),
+            &key,
+        );
+        let body: Value = serde_json::from_slice(&api.handle(&excluded, "ip", 0).body).unwrap();
+        assert_eq!(body["data"].as_array().unwrap().len(), 3);
+        assert!(body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|event| event["event_type"] != "diagnostic"));
     }
 
     #[test]

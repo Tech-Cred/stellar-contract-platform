@@ -143,16 +143,29 @@ impl Observatory {
     }
 
     /// Parse and filter an event fixture supplied as a JSON value.
-    #[tracing::instrument(
-        name = "service.events_filtered",
-        skip(value, contract, topic, event_type, limit)
-    )]
     pub fn events_filtered(
         &self,
         value: &serde_json::Value,
         contract: Option<&str>,
         topic: Option<&str>,
         event_type: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<EventRecord>> {
+        self.events_filtered_with_options(value, contract, topic, event_type, false, limit)
+    }
+
+    /// Parse and filter an event fixture with diagnostic-event exclusion.
+    #[tracing::instrument(
+        name = "service.events_filtered",
+        skip(value, contract, topic, event_type, exclude_diagnostic, limit)
+    )]
+    pub fn events_filtered_with_options(
+        &self,
+        value: &serde_json::Value,
+        contract: Option<&str>,
+        topic: Option<&str>,
+        event_type: Option<&str>,
+        exclude_diagnostic: bool,
         limit: Option<usize>,
     ) -> Result<Vec<EventRecord>> {
         let events = observatory_events::parse_events(value)?;
@@ -165,6 +178,7 @@ impl Observatory {
                 contract: contract.map(str::to_string),
                 topic,
                 event_type: event_type.map(str::to_string),
+                exclude_diagnostic,
                 from_ledger: None,
                 to_ledger: None,
                 limit,

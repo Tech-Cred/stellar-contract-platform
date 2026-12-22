@@ -27,6 +27,51 @@ fn write_temp(bytes: &[u8], suffix: &str) -> tempfile::NamedTempFile {
     file
 }
 
+fn parse_csv(input: &str) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut cell = String::new();
+    let mut quoted = false;
+    let mut characters = input.chars().peekable();
+    while let Some(character) = characters.next() {
+        if quoted {
+            if character == '"' {
+                if characters.peek() == Some(&'"') {
+                    characters.next();
+                    cell.push('"');
+                } else {
+                    quoted = false;
+                }
+            } else {
+                cell.push(character);
+            }
+            continue;
+        }
+        match character {
+            '"' if cell.is_empty() => quoted = true,
+            ',' => row.push(std::mem::take(&mut cell)),
+            '\r' => {
+                if characters.peek() == Some(&'\n') {
+                    characters.next();
+                }
+                row.push(std::mem::take(&mut cell));
+                rows.push(std::mem::take(&mut row));
+            }
+            '\n' => {
+                row.push(std::mem::take(&mut cell));
+                rows.push(std::mem::take(&mut row));
+            }
+            _ => cell.push(character),
+        }
+    }
+    assert!(!quoted, "unterminated quoted CSV field");
+    if !cell.is_empty() || !row.is_empty() {
+        row.push(cell);
+        rows.push(row);
+    }
+    rows
+}
+
 fn contract_entries() -> Vec<ScSpecEntry> {
     vec![
         spec_function(
@@ -1225,6 +1270,119 @@ fn events_without_input_still_fails_without_live_feature() {
         .stderr(predicate::str::contains("--features live"));
 }
 
+#[test]
+fn rpc_network_reports_matching_endpoint_metadata_without_url_secrets() {
+    let fixture = write_temp(
+        br#"{"getNetwork":{"passphrase":"Test SDF Network ; September 2015","protocolVersion":23}}"#,
+        ".json",
+    );
+    let output = binary()
+        .args([
+            "rpc",
+            "network",
+            "--rpc-fixture",
+            fixture.path().to_str().unwrap(),
+            "--rpc-url",
+            "https://rpc.example.org/path?token=SECRET",
+            "--network",
+            "testnet",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let report: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(report["kind"], "rpc.network");
+    assert_eq!(report["data"]["endpoint_host"], "rpc.example.org");
+    assert_eq!(report["data"]["network"], "testnet");
+    assert_eq!(
+        report["data"]["passphrase"],
+        "Test SDF Network ; September 2015"
+    );
+    assert_eq!(report["data"]["protocol_version"], 23);
+    assert_eq!(report["data"]["matches_expected"], true);
+    assert!(report["data"]["warning"].is_null());
+    assert!(!String::from_utf8_lossy(&output).contains("SECRET"));
+}
+
+#[test]
+fn rpc_network_mismatch_is_a_visible_successful_warning() {
+    let fixture = write_temp(
+        br#"{"getNetwork":{"passphrase":"Test SDF Network ; September 2015","protocolVersion":23}}"#,
+        ".json",
+    );
+    let output = binary()
+        .args([
+            "rpc",
+            "network",
+            "--rpc-fixture",
+            fixture.path().to_str().unwrap(),
+            "--network",
+            "public",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let text = String::from_utf8(output).unwrap();
+    assert!(text.contains("warning: RPC endpoint"));
+    assert!(text.contains("public"));
+    assert!(text.contains("Test SDF Network ; September 2015"));
+}
+
+#[test]
+fn rpc_network_propagates_rpc_failures() {
+    let fixture = write_temp(
+        br#"{"getNetwork":{"__error":{"code":-32000,"message":"network unavailable"}}}"#,
+        ".json",
+    );
+    binary()
+        .args([
+            "rpc",
+            "network",
+            "--rpc-fixture",
+            fixture.path().to_str().unwrap(),
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("network unavailable"));
+}
+
+#[test]
+fn rpc_network_uses_selected_profile_and_redacts_endpoint_query() {
+    let fixture = write_temp(
+        br#"{"getNetwork":{"passphrase":"Test SDF Network ; September 2015","protocolVersion":23}}"#,
+        ".json",
+    );
+    let config = write_temp(
+        b"project:\n  network: public\nprofile: testnet\nprofiles:\n  testnet:\n    endpoint: https://testnet.example.org/rpc?token=SECRET\n",
+        ".yml",
+    );
+    let output = binary()
+        .args([
+            "rpc",
+            "network",
+            "--config",
+            config.path().to_str().unwrap(),
+            "--rpc-fixture",
+            fixture.path().to_str().unwrap(),
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let report: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(report["data"]["network"], "testnet");
+    assert_eq!(report["data"]["endpoint_host"], "testnet.example.org");
+    assert_eq!(report["data"]["matches_expected"], true);
+    assert!(!String::from_utf8_lossy(&output).contains("SECRET"));
+}
+
 #[cfg(feature = "live")]
 fn serve_rpc_fixture(fixture: &str) -> String {
     use observatory_rpc::{MockTransport, Transport};
@@ -1416,6 +1574,219 @@ fn events_filters_fixture() {
         .assert()
         .success()
         .stdout(predicate::str::contains("\"returned\": 1"));
+}
+
+#[test]
+fn events_can_exclude_diagnostics_and_compose_with_other_filters() {
+    let file = write_temp(
+        br#"{"events":[
+            {"contractId":"CAAA","type":"contract","topics":[],"data":null},
+            {"contractId":"CAAA","type":"diagnostic","topics":[],"data":null},
+            {"type":"diagnostic","topics":[],"data":null}
+        ]}"#,
+        ".json",
+    );
+    let path = file.path().to_str().unwrap();
+
+    let output = binary()
+        .args([
+            "events",
+            path,
+            "--exclude-diagnostic",
+            "--contract",
+            "CAAA",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let report: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(report["data"]["total"], 3);
+    assert_eq!(report["data"]["returned"], 1);
+    assert_eq!(report["data"]["events"][0]["event_type"], "contract");
+
+    let output = binary()
+        .args([
+            "events",
+            path,
+            "--exclude-diagnostic",
+            "--type",
+            "diagnostic",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let report: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(report["data"]["returned"], 0);
+}
+
+#[test]
+fn events_summary_counts_filtered_events_in_sorted_groups() {
+    let file = write_temp(
+        br#"{"events":[
+            {"contractId":"CBBB","type":"contract","topics":[],"data":null},
+            {"contractId":"CAAA","type":"contract","topics":[],"data":null},
+            {"type":"system","topics":[],"data":null},
+            {"contractId":"CAAA","type":"contract","topics":[],"data":null},
+            {"contractId":"CAAA","type":"diagnostic","topics":[],"data":null}
+        ]}"#,
+        ".json",
+    );
+    let path = file.path().to_str().unwrap();
+    let output = binary()
+        .args(["events", path, "--summary", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let report: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(report["kind"], "events.summary");
+    assert_eq!(report["data"]["total"], 5);
+    assert_eq!(report["data"]["groups"][0]["contract_id"], Value::Null);
+    assert_eq!(report["data"]["groups"][0]["event_type"], "diagnostic");
+    assert_eq!(report["data"]["groups"][1]["contract_id"], Value::Null);
+    assert_eq!(report["data"]["groups"][1]["event_type"], "system");
+    assert_eq!(report["data"]["groups"][2]["contract_id"], "CAAA");
+    assert_eq!(report["data"]["groups"][2]["event_type"], "contract");
+    assert_eq!(report["data"]["groups"][2]["count"], 2);
+    assert_eq!(report["data"]["groups"][3]["event_type"], "diagnostic");
+    assert_eq!(report["data"]["groups"][4]["contract_id"], "CBBB");
+
+    let filtered = binary()
+        .args([
+            "events",
+            path,
+            "--summary",
+            "--contract",
+            "CAAA",
+            "--type",
+            "contract",
+            "--limit",
+            "1",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let filtered: Value = serde_json::from_slice(&filtered).unwrap();
+    assert_eq!(filtered["data"]["total"], 1);
+    assert_eq!(filtered["data"]["groups"][0]["count"], 1);
+
+    let empty = write_temp(br#"{"events":[]}"#, ".json");
+    let empty_output = binary()
+        .args([
+            "events",
+            empty.path().to_str().unwrap(),
+            "--summary",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let empty: Value = serde_json::from_slice(&empty_output).unwrap();
+    assert_eq!(empty["data"]["total"], 0);
+    assert_eq!(empty["data"]["groups"], serde_json::json!([]));
+}
+
+#[test]
+fn events_csv_round_trips_json_cells_and_handles_empty_results() {
+    use stellar_xdr::{Limits, ScString, ScVal, StringM, WriteXdr};
+    let special = "topic,\"quoted\"\nline";
+    let topic = ScVal::String(ScString(StringM::try_from(special).unwrap()))
+        .to_xdr_base64(Limits::none())
+        .unwrap();
+    let data = ScVal::String(ScString(
+        StringM::try_from("data,\"quoted\"\nline").unwrap(),
+    ))
+    .to_xdr_base64(Limits::none())
+    .unwrap();
+    let fixture = serde_json::json!({
+        "events": [{
+            "ledger": 12,
+            "txHash": "tx,1",
+            "contractId": "CAAA",
+            "type": "contract",
+            "topics": [topic],
+            "data": data
+        }]
+    });
+    let file = write_temp(fixture.to_string().as_bytes(), ".json");
+    let output = binary()
+        .args(["events", file.path().to_str().unwrap(), "--format", "csv"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let rows = parse_csv(std::str::from_utf8(&output).unwrap());
+    assert_eq!(
+        rows[0],
+        vec![
+            "ledger",
+            "tx_hash",
+            "contract_id",
+            "event_type",
+            "topics",
+            "data"
+        ]
+    );
+    assert_eq!(rows.len(), 2);
+    assert_eq!(serde_json::from_str::<Value>(&rows[1][0]).unwrap(), 12);
+    assert_eq!(serde_json::from_str::<String>(&rows[1][1]).unwrap(), "tx,1");
+    assert_eq!(serde_json::from_str::<String>(&rows[1][2]).unwrap(), "CAAA");
+    let topics: Vec<String> = serde_json::from_str(&rows[1][4]).unwrap();
+    assert_eq!(serde_json::from_str::<String>(&topics[0]).unwrap(), special);
+    assert_eq!(
+        serde_json::from_str::<String>(&rows[1][5]).unwrap(),
+        "data,\"quoted\"\nline"
+    );
+
+    let empty = write_temp(br#"{"events":[]}"#, ".json");
+    let output = binary()
+        .args(["events", empty.path().to_str().unwrap(), "--format", "csv"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert_eq!(
+        parse_csv(std::str::from_utf8(&output).unwrap()),
+        vec![vec![
+            "ledger",
+            "tx_hash",
+            "contract_id",
+            "event_type",
+            "topics",
+            "data"
+        ]]
+    );
+
+    binary()
+        .args(["doctor", "--format", "csv"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("only available for `events`"));
+    binary()
+        .args([
+            "events",
+            empty.path().to_str().unwrap(),
+            "--summary",
+            "--format",
+            "csv",
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("cannot be combined"));
 }
 
 #[test]
