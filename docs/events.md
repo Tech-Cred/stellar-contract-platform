@@ -18,6 +18,9 @@ raw topic or data value is limited to 1 MiB.
     {
       "contractId": "C...",
       "ledger": 123,
+      "transactionIndex": 0,
+      "operationIndex": 1,
+      "id": "0000000000000000001-0000000000",
       "txHash": "abcd",
       "type": "contract",
       "topics": ["<base64 ScVal>", "<base64 ScVal>"],
@@ -28,8 +31,9 @@ raw topic or data value is limited to 1 MiB.
 ```
 
 A bare array is also accepted. `topics` and `data` are optional; `type` defaults
-to `contract`. Topics and data are decoded as Stellar `ScVal` XDR and rendered to
-JSON.
+to `contract`. RPC position metadata (`transactionIndex`, `operationIndex`, and
+the event index encoded in `id`) is optional. Topics and data are decoded as
+Stellar `ScVal` XDR and rendered to JSON.
 
 ## Event types
 
@@ -71,8 +75,8 @@ accepted as an alias):
 ```
 
 The contract id, event type, topics, and data are normalized exactly like a
-fixture entry. `ledger` and `txHash` are optional metadata that only a fixture
-can provide; a bare blob leaves them `null`. Malformed base64 or XDR returns a
+fixture entry. Positional metadata and `txHash` can be provided alongside the
+blob; a bare blob leaves them absent. Malformed base64 or XDR returns a
 structured decode error.
 
 ## Filtering
@@ -105,6 +109,15 @@ The only behavior worth calling out is the contract filter: it matches the
 only when no contract filter is supplied. Type and topic filters work on the
 normalized fields and do not special-case diagnostic events.
 
+## Ordering
+
+CLI output is sorted before filters and `--limit` are applied: first by ledger,
+transaction index, operation index, and the event index suffix from the RPC
+`id`. Missing position values sort before present values. Events tied on those
+fields use a stable content key (contract id, transaction hash, event type,
+rendered topics and data, then raw XDR fields), so shuffled fixture/RPC input
+produces the same order. Identical event records are retained.
+
 ## Limitations
 
 - Declared events (specification) and emitted events (fixture) are distinct.
@@ -113,7 +126,8 @@ normalized fields and do not special-case diagnostic events.
   matched against their rendered JSON.
 - Historical event retrieval is opt-in and offline-only in the default test
   suite. The `events --rpc-fixture` path reads a mock `getEvents` response,
-  normalizes `contractId`/`ledger`/`txHash`/`type`/`topic`/`value`, and paginates
+  normalizes `contractId`/`ledger`/`transactionIndex`/`operationIndex`/`id`/
+  `txHash`/`type`/`topic`/`value`, and paginates
   using the returned cursor. A CLI built with `--features live` can fetch the
   same pages from `--rpc-url`, configured `rpc.endpoint`, or the resolved
   network default; endpoint validation and the SSRF policy apply before any

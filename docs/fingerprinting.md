@@ -8,21 +8,26 @@ Fingerprints provide stable identity for artifacts and interfaces.
 | ----------- | ------ | -------------- |
 | Artifact SHA-256 | The exact WASM bytes | Interface meaning, source |
 | Interface SHA-256 | The canonical interface (functions, types, events) | Implementation, metadata |
+| Source-only SHA-256 | Raw contract spec bytes and canonical interface JSON | Compiled code |
 
 ## Fingerprint metadata
 
 Fingerprint reports include the metadata needed to interpret the digest:
 
 - `algorithm` identifies the hash algorithm and is currently `sha256`.
-- `version` identifies the fingerprint input definition and is currently `1`.
+- `version` identifies the input definition for the selected mode. Existing
+  artifact and interface fingerprints remain at version `1`; source-only mode
+  has its own versioned framing, also currently `1`.
 
 Both fields are emitted by the CLI JSON report, the REST API response, and the
 library responses (`observatory_wasm::FingerprintAlgorithm` and
-`observatory_wasm::FINGERPRINT_VERSION` expose the defaults). The metadata does
-not change the digest calculation: the default SHA-256 digests remain
-byte-identical. Bump the version only when the hashed input definition changes,
-and identify a new hash algorithm by its `algorithm` value rather than reusing
-the SHA-256 identifier.
+`observatory_wasm::FINGERPRINT_VERSION` expose the default mode's values).
+Source-only reports add an explicit `mode: "source_only"` and use
+`observatory_wasm::SOURCE_ONLY_FINGERPRINT_VERSION`. The metadata does not
+change existing digest calculations: default SHA-256 digests remain
+byte-identical. Bump a mode's version only when its hashed input definition
+changes, and identify a new hash algorithm by its `algorithm` value rather than
+reusing the SHA-256 identifier.
 
 ## Artifact fingerprint
 
@@ -120,3 +125,34 @@ same interface  !=  same implementation
 
 Two contracts can expose an identical interface and behave differently. The
 interface fingerprint captures the interface, not the behavior.
+
+## Source-only fingerprint (`--source-only`)
+
+`fingerprint <wasm> --source-only` computes `source_only_sha256` from exactly
+two inputs: the raw `contractspecv0` custom-section payload and the canonical
+interface JSON produced with the standard canonicalization options. The mode
+requires a contract specification section; missing or invalid specifications
+are reported as errors.
+
+The hash input is framed to separate modes, components, and concatenation
+boundaries. For source-only version `v`, the SHA-256 preimage is:
+
+```text
+ASCII("stellar-contract-platform\0source-only\0")
+|| u32be(v)
+|| u64be(len("contractspecv0")) || ASCII("contractspecv0")
+|| u64be(len(spec_bytes)) || spec_bytes
+|| u64be(len("canonical-interface-json")) || ASCII("canonical-interface-json")
+|| u64be(len(canonical_json)) || canonical_json
+```
+
+Lengths are unsigned 64-bit big-endian byte counts. The framed component order
+is fixed. The output identifies this mode and version explicitly; it does not
+include an artifact fingerprint. `--source-only --explain` also reports each
+input component's size and independent SHA-256 digest. As a result, changes to
+compiled code alone do not change this fingerprint, while changes to the raw
+specification or canonical interface do.
+
+The canonical interface must be extracted from the WASM, so source-only mode
+uses the same in-memory load bound as interface fingerprinting and fails
+explicitly when an artifact exceeds that bound.

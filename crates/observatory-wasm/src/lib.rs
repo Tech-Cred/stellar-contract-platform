@@ -601,10 +601,36 @@ impl std::fmt::Display for FingerprintAlgorithm {
 /// select a hash algorithm; that is identified by [`FingerprintAlgorithm`].
 pub const FINGERPRINT_VERSION: u32 = 1;
 
+/// Version of the source-only fingerprint framing.
+pub const SOURCE_ONLY_FINGERPRINT_VERSION: u32 = 1;
+
 /// Compute the canonical artifact fingerprint (SHA-256 of the bytes).
 #[must_use]
 pub fn artifact_fingerprint(bytes: &[u8]) -> String {
     sha256_hex(bytes)
+}
+
+/// Hash the contract specification and canonical interface using the
+/// versioned, length-framed source-only fingerprint definition.
+#[must_use]
+pub fn source_only_fingerprint(spec_section: &[u8], canonical_interface: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"stellar-contract-platform\0source-only\0");
+    hasher.update(SOURCE_ONLY_FINGERPRINT_VERSION.to_be_bytes());
+    update_framed_fingerprint_input(&mut hasher, b"contractspecv0", spec_section);
+    update_framed_fingerprint_input(
+        &mut hasher,
+        b"canonical-interface-json",
+        canonical_interface,
+    );
+    hex::encode(hasher.finalize())
+}
+
+fn update_framed_fingerprint_input(hasher: &mut Sha256, name: &[u8], bytes: &[u8]) {
+    hasher.update((name.len() as u64).to_be_bytes());
+    hasher.update(name);
+    hasher.update((bytes.len() as u64).to_be_bytes());
+    hasher.update(bytes);
 }
 
 /// Byte size and digest of the raw `contractspecv0` custom section.
@@ -1038,6 +1064,24 @@ mod tests {
         let b = artifact_fingerprint(&module_with_custom_section("x", &[1]));
         assert_ne!(a, b);
         assert_eq!(a.len(), 64);
+    }
+
+    #[test]
+    fn source_only_fingerprint_frames_and_hashes_both_components() {
+        let baseline = source_only_fingerprint(b"spec", b"interface");
+        assert_eq!(baseline.len(), 64);
+        assert_ne!(
+            baseline,
+            source_only_fingerprint(b"changed spec", b"interface")
+        );
+        assert_ne!(
+            baseline,
+            source_only_fingerprint(b"spec", b"changed interface")
+        );
+        assert_ne!(
+            source_only_fingerprint(b"ab", b"c"),
+            source_only_fingerprint(b"a", b"bc")
+        );
     }
 
     #[test]

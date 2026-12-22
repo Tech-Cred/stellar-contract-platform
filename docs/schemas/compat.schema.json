@@ -12,19 +12,69 @@
     "version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+" },
     "data": {
       "type": "object",
-      "additionalProperties": false,
-      "required": ["status", "policy", "reasons", "diff"],
-      "properties": {
-        "status": { "enum": ["compatible", "incompatible", "unknown"] },
-        "policy": {
+      "oneOf": [
+        {
           "type": "object",
           "additionalProperties": false,
-          "required": ["rules"],
+          "required": ["status", "policy", "reasons", "diff"],
           "properties": {
-            "rules": {
+            "status": { "enum": ["compatible", "incompatible", "unknown"] },
+            "policy": {
               "type": "object",
               "additionalProperties": false,
-              "required": [
+              "required": ["rules"],
+              "properties": {
+                "rules": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "function_added",
+                    "function_removed",
+                    "function_changed",
+                    "function_renamed",
+                    "type_added",
+                    "type_removed",
+                    "type_renamed",
+                    "type_changed",
+                    "enum_case_added",
+                    "event_added",
+                    "event_removed",
+                    "event_renamed",
+                    "event_changed"
+                  ],
+                  "properties": {
+                    "function_added": { "enum": ["breaking", "note"] },
+                    "function_removed": { "enum": ["breaking", "note"] },
+                    "function_changed": { "enum": ["breaking", "note"] },
+                    "function_renamed": { "enum": ["breaking", "note"] },
+                    "type_added": { "enum": ["breaking", "note"] },
+                    "type_removed": { "enum": ["breaking", "note"] },
+                    "type_renamed": { "enum": ["breaking", "note"] },
+                    "type_changed": { "enum": ["breaking", "note"] },
+                    "enum_case_added": { "enum": ["breaking", "note"] },
+                    "event_added": { "enum": ["breaking", "note"] },
+                    "event_removed": { "enum": ["breaking", "note"] },
+                    "event_renamed": { "enum": ["breaking", "note"] },
+                    "event_changed": { "enum": ["breaking", "note"] }
+                  }
+                }
+              }
+            },
+            "policy_source": {
+              "type": "string",
+              "description": "Non-secret provenance of the resolved policy: `default`, a selected profile name, or a policy/config file path. Omitted when a library caller supplies the policy directly."
+            },
+            "reasons": { "type": "array", "items": { "type": "object" } },
+            "diff": { "type": "object" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["change_kind", "breaking", "policy_source"],
+          "properties": {
+            "change_kind": {
+              "enum": [
                 "function_added",
                 "function_removed",
                 "function_changed",
@@ -38,32 +88,13 @@
                 "event_removed",
                 "event_renamed",
                 "event_changed"
-              ],
-              "properties": {
-                "function_added": { "enum": ["breaking", "note"] },
-                "function_removed": { "enum": ["breaking", "note"] },
-                "function_changed": { "enum": ["breaking", "note"] },
-                "function_renamed": { "enum": ["breaking", "note"] },
-                "type_added": { "enum": ["breaking", "note"] },
-                "type_removed": { "enum": ["breaking", "note"] },
-                "type_renamed": { "enum": ["breaking", "note"] },
-                "type_changed": { "enum": ["breaking", "note"] },
-                "enum_case_added": { "enum": ["breaking", "note"] },
-                "event_added": { "enum": ["breaking", "note"] },
-                "event_removed": { "enum": ["breaking", "note"] },
-                "event_renamed": { "enum": ["breaking", "note"] },
-                "event_changed": { "enum": ["breaking", "note"] }
-              }
-            }
+              ]
+            },
+            "breaking": { "type": "boolean" },
+            "policy_source": { "type": "string" }
           }
-        },
-        "policy_source": {
-          "type": "string",
-          "description": "Non-secret provenance of the resolved policy: `default`, a selected profile name, or a policy/config file path. Omitted when a library caller supplies the policy directly."
-        },
-        "reasons": { "type": "array", "items": { "type": "object" } },
-        "diff": { "type": "object" }
-      }
+        }
+      ]
     }
   }
 }

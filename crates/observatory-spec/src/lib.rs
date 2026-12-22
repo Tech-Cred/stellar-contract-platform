@@ -23,7 +23,11 @@ pub use model::{
     SpecFunction, SpecParam, SpecStruct, SpecType, SpecUnion, SpecUnionCase,
     SPEC_JSON_SCHEMA_VERSION,
 };
-pub use validate::{first_unknown_type_reference, validate_udt_references, SpecValidationError};
+pub use validate::{
+    duplicate_entity_names, duplicate_entity_names_in_entries, first_unknown_type_reference,
+    validate_udt_references, validate_unique_entity_names, validate_unique_entity_names_in_entries,
+    SpecValidationError,
+};
 
 pub use observatory_core::limits::MAX_SYMBOL_BYTES;
 
@@ -116,6 +120,9 @@ pub fn parse_entries(bytes: &[u8]) -> Result<Vec<ScSpecEntry>> {
 }
 
 /// Normalize decoded entries into the parser-independent model.
+///
+/// This conversion does not check for duplicate entity names; use [`parse`] or
+/// [`validate`] when validation is required.
 #[must_use]
 pub fn normalize(entries: Vec<ScSpecEntry>) -> ContractSpec {
     let mut spec = ContractSpec::default();
@@ -219,11 +226,20 @@ pub fn normalize(entries: Vec<ScSpecEntry>) -> ContractSpec {
 }
 
 /// Parse a raw specification section into the normalized model.
+///
+/// Duplicate function, user-defined type, or event names are rejected before
+/// normalization. Function, type, and event names occupy separate namespaces.
 pub fn parse(bytes: &[u8]) -> Result<ContractSpec> {
-    Ok(normalize(parse_entries(bytes)?))
+    let entries = parse_entries(bytes)?;
+    validate_unique_entity_names_in_entries(&entries)
+        .map_err(|error| ObservatoryError::spec(error.to_string()))?;
+    Ok(normalize(entries))
 }
 
 /// Extract and parse the `contractspecv0` section from a WASM module.
+///
+/// Duplicate function, user-defined type, or event names are rejected before
+/// the entries are normalized.
 pub fn parse_wasm(wasm: &[u8]) -> Result<ContractSpec> {
     let section =
         observatory_wasm::extract_custom_section(wasm, observatory_wasm::CONTRACT_SPEC_SECTION)?
@@ -386,28 +402,17 @@ impl ContractSpec {
 }
 
 /// Validate a normalized specification and return any issues.
+///
+/// Duplicate function, type, and event names are errors. These namespaces are
+/// independent, while all user-defined type declarations share one namespace.
 #[must_use]
 pub fn validate(spec: &ContractSpec) -> Vec<SpecIssue> {
     let mut issues = Vec::new();
 
-    let mut function_names: Vec<&str> = spec.functions.iter().map(|f| f.name.as_str()).collect();
-    function_names.sort_unstable();
-    for pair in function_names.windows(2) {
-        if pair[0] == pair[1] {
-            issues.push(SpecIssue {
-                severity: SpecSeverity::Error,
-                message: format!("duplicate function name `{}`", pair[0]),
-            });
-        }
-    }
-
-    let mut udt_names = spec.udt_names();
-    let original_len = udt_names.len();
-    udt_names.dedup();
-    if udt_names.len() != original_len {
+    for error in duplicate_entity_names(spec) {
         issues.push(SpecIssue {
             severity: SpecSeverity::Error,
-            message: "duplicate user-defined type name".to_string(),
+            message: error.to_string(),
         });
     }
 
@@ -416,17 +421,6 @@ pub fn validate(spec: &ContractSpec) -> Vec<SpecIssue> {
             severity: SpecSeverity::Error,
             message: error.to_string(),
         });
-    }
-
-    let mut event_names: Vec<&str> = spec.events.iter().map(|e| e.name.as_str()).collect();
-    event_names.sort_unstable();
-    for pair in event_names.windows(2) {
-        if pair[0] == pair[1] {
-            issues.push(SpecIssue {
-                severity: SpecSeverity::Warning,
-                message: format!("duplicate event name `{}`", pair[0]),
-            });
-        }
     }
 
     for function in &spec.functions {
@@ -654,6 +648,59 @@ mod tests {
     }
 
     #[test]
+    fn parse_rejects_duplicate_function_and_type_names_before_normalizing() {
+        let cases = [
+            (
+                vec![
+                    spec_function("shared", &[], None),
+                    spec_function("shared", &[], None),
+                ],
+                "duplicate function name `shared`",
+            ),
+            (
+                vec![spec_struct("Shared", &[]), spec_enum("Shared", &[])],
+                "duplicate type name `Shared`",
+            ),
+        ];
+        for (entries, expected) in cases {
+            let error = parse(&encode_spec_entries(&entries)).unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains(expected), "{message}");
+            assert!(message.contains("spec entries[0]"), "{message}");
+            assert!(message.contains("spec entries[1]"), "{message}");
+        }
+    }
+
+    #[test]
+    fn parse_wasm_rejects_duplicate_event_names() {
+        let entries = [
+            spec_event("changed", &[], &[]),
+            spec_event("changed", &[], &[]),
+        ];
+        let error = parse_wasm(&module_with_spec(&entries)).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("duplicate event name `changed`"),
+            "{message}"
+        );
+        assert!(message.contains("spec entries[0]"), "{message}");
+        assert!(message.contains("spec entries[1]"), "{message}");
+    }
+
+    #[test]
+    fn parse_allows_identical_names_in_separate_entity_namespaces() {
+        let entries = [
+            spec_function("shared", &[], None),
+            spec_struct("shared", &[]),
+            spec_event("shared", &[], &[]),
+        ];
+        let spec = parse(&encode_spec_entries(&entries)).unwrap();
+        assert!(validate(&spec)
+            .iter()
+            .all(|issue| !issue.message.contains("duplicate")));
+    }
+
+    #[test]
     fn missing_spec_section_errors() {
         let error = parse_wasm(&observatory_testutil::minimal_module()).unwrap_err();
         assert!(matches!(error, ObservatoryError::Spec(_)));
@@ -768,6 +815,31 @@ mod tests {
         assert!(issues
             .iter()
             .any(|issue| issue.message.contains("unknown type `Missing`")));
+    }
+
+    #[test]
+    fn validation_reports_duplicate_functions_types_and_events_as_errors() {
+        let spec = normalize(vec![
+            spec_function("shared", &[], None),
+            spec_function("shared", &[], None),
+            spec_struct("SharedType", &[]),
+            spec_enum("SharedType", &[]),
+            spec_event("shared_event", &[], &[]),
+            spec_event("shared_event", &[], &[]),
+        ]);
+        let issues = validate(&spec);
+        for expected in [
+            "duplicate function name `shared`",
+            "duplicate type name `SharedType`",
+            "duplicate event name `shared_event`",
+        ] {
+            assert!(
+                issues.iter().any(|issue| {
+                    issue.severity == SpecSeverity::Error && issue.message.contains(expected)
+                }),
+                "missing validation error `{expected}`: {issues:?}"
+            );
+        }
     }
 
     #[test]

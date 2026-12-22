@@ -12,20 +12,40 @@
     "version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+" },
     "data": {
       "type": "object",
-      "additionalProperties": false,
-      "required": ["algorithm", "version", "artifact_sha256", "interface_sha256"],
-      "properties": {
-        "algorithm": { "const": "sha256" },
-        "version": { "const": 1 },
-        "artifact_sha256": { "$ref": "#/$defs/sha256" },
-        "interface_sha256": {
-          "oneOf": [{ "$ref": "#/$defs/sha256" }, { "type": "null" }]
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["algorithm", "version", "artifact_sha256", "interface_sha256"],
+          "properties": {
+            "algorithm": { "const": "sha256" },
+            "version": { "const": 1 },
+            "artifact_sha256": { "$ref": "#/$defs/sha256" },
+            "interface_sha256": {
+              "oneOf": [{ "$ref": "#/$defs/sha256" }, { "type": "null" }]
+            },
+            "components": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/component" }
+            }
+          }
         },
-        "components": {
-          "type": "array",
-          "items": { "$ref": "#/$defs/component" }
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode", "algorithm", "version", "source_only_sha256"],
+          "properties": {
+            "mode": { "const": "source_only" },
+            "algorithm": { "const": "sha256" },
+            "version": { "const": 1 },
+            "source_only_sha256": { "$ref": "#/$defs/sha256" },
+            "components": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/component" }
+            }
+          }
         }
-      }
+      ]
     }
   },
   "$defs": {

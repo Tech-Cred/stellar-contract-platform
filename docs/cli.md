@@ -97,7 +97,8 @@ certification. See [security.md](security.md#sarif-output).
 Summarizes the contract specification. `--search` filters functions, types,
 and events by a case-insensitive substring of their name; `--kind` restricts
 results to one of `function`, `struct`, `enum`, `union`, `error-enum`, or
-`event`. Empty matches succeed with an empty result. Filters compose with
+`event`. Duplicate function, user-defined type, or event names are rejected
+before normalization. Empty matches succeed with an empty result. Filters compose with
 `--function`/`--type`; contradictory combinations (for example
 `--function x --kind struct`, or `--function` with `--type`) fail. `--function` prints a single function;
 `--type` prints a single user-defined type.
@@ -151,6 +152,19 @@ document; see [compatibility.md](compatibility.md). The GitHub Action exposes
 (`strict`, `lenient`, or `additive`, forwarded as `--policy`) for this command; see
 [ci.md](ci.md#github-action).
 
+### `compat explain <CHANGE_KIND> [--policy strict|lenient|additive] [--policy-file <FILE>]`
+
+Print whether one stable change kind is breaking under the selected policy,
+without requiring WASM inputs. For example:
+
+```console
+observatory compat explain function_removed --policy lenient
+```
+
+With JSON output, `data` contains `change_kind`, `breaking`, and
+`policy_source`. Unknown change-kind names are rejected and list the supported
+names. Policy files use the same validation as `compat <OLD> <NEW>`.
+
 ### `fingerprint <WASM>`
 
 Prints the artifact SHA-256 and, when a specification is present, the canonical
@@ -162,6 +176,11 @@ for `artifact`, `contract_spec` (raw `contractspecv0` payload), and
 `canonical_interface` (canonical interface JSON). The default fingerprint is
 unchanged. Component digests other than the artifact are informational; see
 [fingerprinting.md](fingerprinting.md#explain-mode---explain).
+
+`--source-only` instead prints a separately versioned digest of the raw
+contract spec and canonical interface, excluding compiled code. It requires a
+valid contract spec; see
+[fingerprinting.md](fingerprinting.md#source-only-fingerprint---source-only).
 
 ### `deployment inspect <CONTRACT_ID> [--rpc-fixture <FILE>] [--rpc-url <URL>] [--network <NET>]`
 

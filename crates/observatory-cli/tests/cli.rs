@@ -1025,6 +1025,93 @@ fn fingerprint_explain_reports_same_default_and_stable_components() {
 }
 
 #[test]
+fn fingerprint_source_only_ignores_code_but_tracks_interface_changes() {
+    let entries = contract_entries();
+    let with_code = |entries: &[ScSpecEntry], code: &[u8]| {
+        let mut module = module_with_spec(entries);
+        module.extend_from_slice(&[1, 4, 1, 0x60, 0, 0]);
+        module.extend_from_slice(&[3, 2, 1, 0]);
+        module.extend_from_slice(code);
+        module
+    };
+    let code_a = with_code(&entries, &[10, 4, 1, 2, 0, 0x0b]);
+    let code_b = with_code(&entries, &[10, 5, 1, 3, 0, 1, 0x0b]);
+    assert_ne!(
+        observatory_wasm::artifact_fingerprint(&code_a),
+        observatory_wasm::artifact_fingerprint(&code_b)
+    );
+
+    let run_source_only = |module: &[u8]| {
+        let file = write_temp(module, ".wasm");
+        let output = binary()
+            .args([
+                "fingerprint",
+                file.path().to_str().unwrap(),
+                "--source-only",
+                "--explain",
+                "--json",
+            ])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice::<Value>(&output).unwrap()
+    };
+    let first = run_source_only(&code_a);
+    let second = run_source_only(&code_b);
+    let repeated = run_source_only(&code_a);
+
+    assert_eq!(first["data"]["mode"], "source_only");
+    assert_eq!(first["data"]["algorithm"], "sha256");
+    assert_eq!(
+        first["data"]["version"],
+        observatory_wasm::SOURCE_ONLY_FINGERPRINT_VERSION
+    );
+    assert_eq!(
+        first["data"]["source_only_sha256"],
+        second["data"]["source_only_sha256"]
+    );
+    assert_eq!(
+        first["data"]["source_only_sha256"],
+        repeated["data"]["source_only_sha256"]
+    );
+    assert!(first["data"].get("artifact_sha256").is_none());
+    assert_eq!(first["data"]["components"][0]["name"], "contract_spec");
+    assert_eq!(
+        first["data"]["components"][1]["name"],
+        "canonical_interface"
+    );
+
+    let changed_entries = [spec_function(
+        "burn",
+        &[("amount", ScSpecTypeDef::I128)],
+        None,
+    )];
+    let changed_interface = with_code(&changed_entries, &[10, 4, 1, 2, 0, 0x0b]);
+    let changed = run_source_only(&changed_interface);
+    assert_ne!(
+        first["data"]["source_only_sha256"],
+        changed["data"]["source_only_sha256"]
+    );
+}
+
+#[test]
+fn fingerprint_source_only_requires_a_contract_spec() {
+    let file = write_temp(&minimal_module(), ".wasm");
+    binary()
+        .args([
+            "fingerprint",
+            file.path().to_str().unwrap(),
+            "--source-only",
+            "--json",
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("contractspecv0"));
+}
+
+#[test]
 fn fingerprint_explain_separates_code_only_and_spec_only_changes() {
     let base = module_with_spec(&contract_entries());
     let mut code_changed = base.clone();
@@ -1416,6 +1503,61 @@ fn events_filters_fixture() {
         .assert()
         .success()
         .stdout(predicate::str::contains("\"returned\": 1"));
+}
+
+#[test]
+fn events_output_order_is_independent_of_input_order_and_applied_before_limit() {
+    let event = |transaction_index: u32, event_index: u32| {
+        serde_json::json!({
+            "ledger": 12,
+            "transactionIndex": transaction_index,
+            "operationIndex": 0,
+            "id": format!("0000000000000000012-{event_index:010}"),
+            "topics": [],
+            "data": null
+        })
+    };
+    let first_fixture = write_temp(
+        serde_json::json!({
+            "events": [
+                event(2, 0),
+                event(1, 2),
+                event(1, 1)
+            ]
+        })
+        .to_string()
+        .as_bytes(),
+        ".json",
+    );
+    let second_fixture = write_temp(
+        serde_json::json!({
+            "events": [
+                event(1, 1),
+                event(2, 0),
+                event(1, 2)
+            ]
+        })
+        .to_string()
+        .as_bytes(),
+        ".json",
+    );
+
+    let run = |path: &std::path::Path| {
+        let output = binary()
+            .args(["events", path.to_str().unwrap(), "--limit", "2", "--json"])
+            .output()
+            .expect("run events command");
+        assert!(output.status.success());
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let first = run(first_fixture.path());
+    let second = run(second_fixture.path());
+
+    assert_eq!(first["data"]["events"], second["data"]["events"]);
+    assert_eq!(first["data"]["returned"], 2);
+    assert_eq!(first["data"]["events"][0]["transaction_index"], 1);
+    assert_eq!(first["data"]["events"][0]["event_index"], 1);
+    assert_eq!(first["data"]["events"][1]["event_index"], 2);
 }
 
 #[test]
@@ -2720,6 +2862,121 @@ fn policy_file_selects_rules_and_echoes_the_resolved_policy() {
         .code(2)
         .stdout(predicate::str::contains("function_removal_is_breaking"))
         .stdout(predicate::str::contains("\"code\":\"invalid_input\""));
+}
+
+#[test]
+fn compat_explain_matches_strict_and_lenient_policies_for_every_change_kind() {
+    for kind in observatory_diff::ChangeKind::ALL {
+        for (policy_name, policy) in [
+            ("strict", observatory_compat::CompatibilityPolicy::strict()),
+            (
+                "lenient",
+                observatory_compat::CompatibilityPolicy::lenient(),
+            ),
+        ] {
+            let output = binary()
+                .args([
+                    "compat",
+                    "explain",
+                    kind.as_str(),
+                    "--policy",
+                    policy_name,
+                    "--json",
+                ])
+                .assert()
+                .success()
+                .get_output()
+                .stdout
+                .clone();
+            let document: Value = serde_json::from_slice(&output).unwrap();
+            assert_eq!(document["kind"], "compat");
+            assert_eq!(document["data"]["change_kind"], kind.as_str());
+            assert_eq!(
+                document["data"]["breaking"],
+                policy.is_breaking(kind),
+                "{} under {policy_name}",
+                kind.as_str()
+            );
+            assert_eq!(
+                document["data"]["policy_source"],
+                format!("preset:{policy_name}")
+            );
+        }
+    }
+
+    let default_output = binary()
+        .args(["compat", "explain", "function_removed", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let default_document: Value = serde_json::from_slice(&default_output).unwrap();
+    assert!(default_document["data"]["breaking"].as_bool().unwrap());
+    assert!(default_document["data"]["policy_source"].is_string());
+
+    binary()
+        .args([
+            "compat",
+            "explain",
+            "function_removed",
+            "--policy",
+            "strict",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "function_removed is breaking under policy source `preset:strict`",
+        ));
+}
+
+#[test]
+fn compat_explain_validates_change_kind_and_policy_files() {
+    binary()
+        .args(["compat", "explain", "not_a_change_kind", "--json"])
+        .assert()
+        .code(2)
+        .stdout(predicate::str::contains("unknown change kind"))
+        .stdout(predicate::str::contains("function_added"));
+
+    let strict = write_temp(
+        &serde_json::to_vec(&observatory_compat::CompatibilityPolicy::strict()).unwrap(),
+        ".json",
+    );
+    let output = binary()
+        .args([
+            "compat",
+            "explain",
+            "function_removed",
+            "--policy-file",
+            strict.path().to_str().unwrap(),
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let document: Value = serde_json::from_slice(&output).unwrap();
+    assert!(document["data"]["breaking"].as_bool().unwrap());
+    assert_eq!(
+        document["data"]["policy_source"],
+        strict.path().to_str().unwrap()
+    );
+
+    let invalid = write_temp(b"{\"rules\":{\"not_a_change_kind\":\"breaking\"}}", ".json");
+    binary()
+        .args([
+            "compat",
+            "explain",
+            "function_removed",
+            "--policy-file",
+            invalid.path().to_str().unwrap(),
+            "--json",
+        ])
+        .assert()
+        .code(2)
+        .stdout(predicate::str::contains("invalid compatibility policy"));
 }
 
 #[test]
