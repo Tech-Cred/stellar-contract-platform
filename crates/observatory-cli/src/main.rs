@@ -123,9 +123,9 @@ enum Command {
     },
     /// Diff two contract interfaces.
     Diff {
-        /// Baseline contract WASM, or `-` to read from stdin.
+        /// Baseline WASM or canonical interface `.json`; `-` reads WASM stdin.
         old: PathBuf,
-        /// Updated contract WASM, or `-` to read from stdin (not both).
+        /// Updated WASM or canonical interface `.json`; `-` reads WASM stdin (not both).
         new: PathBuf,
         /// Render the diff as Markdown (human mode only).
         #[arg(long)]
@@ -134,15 +134,20 @@ enum Command {
     /// Assess compatibility of two contract interfaces.
     Compat {
         /// Baseline contract WASM, or `-` to read from stdin.
-        old: PathBuf,
+        old: Option<PathBuf>,
         /// Updated contract WASM, or `-` to read from stdin (not both).
-        new: PathBuf,
+        new: Option<PathBuf>,
+        #[command(subcommand)]
+        command: Option<CompatCommand>,
         /// Compatibility policy: `strict`, `lenient`, or `additive` (overrides the project config).
         #[arg(long, conflicts_with = "policy_file")]
         policy: Option<String>,
         /// Compatibility policy document (`.yml`, `.yaml`, `.toml`, or `.json`).
         #[arg(long, value_name = "FILE")]
         policy_file: Option<PathBuf>,
+        /// Explicit JSON compatibility waiver file.
+        #[arg(long, value_name = "FILE")]
+        waiver_file: Option<PathBuf>,
     },
     /// Compare strict and lenient compatibility verdicts by change kind.
     Matrix {
@@ -150,6 +155,9 @@ enum Command {
         old: PathBuf,
         /// Updated contract WASM or canonical interface JSON.
         new: PathBuf,
+        /// Add a custom policy column (repeatable).
+        #[arg(long = "policy-file", value_name = "FILE")]
+        policy_files: Vec<PathBuf>,
     },
     /// Compute deterministic fingerprints for a contract artifact.
     Fingerprint {
@@ -206,6 +214,20 @@ enum Command {
         /// Shell to generate completions for.
         #[arg(value_enum)]
         shell: Shell,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CompatCommand {
+    /// Compare strict and lenient verdicts by change kind. Exit follows strict.
+    Matrix {
+        /// Baseline WASM or canonical interface JSON.
+        old: PathBuf,
+        /// Updated WASM or canonical interface JSON.
+        new: PathBuf,
+        /// Add a custom policy column (repeatable).
+        #[arg(long = "policy-file", value_name = "FILE")]
+        policy_files: Vec<PathBuf>,
     },
 }
 
@@ -859,7 +881,15 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             new,
             policy,
             policy_file,
+            waiver_file,
+            command: None,
         } => {
+            let old = old
+                .as_ref()
+                .ok_or_else(|| ObservatoryError::invalid("compat requires OLD and NEW inputs"))?;
+            let new = new
+                .as_ref()
+                .ok_or_else(|| ObservatoryError::invalid("compat requires OLD and NEW inputs"))?;
             reject_two_stdin(old, new)?;
             let policy = if let Some(path) = policy_file {
                 observatory_platform::load_policy(path)?
@@ -878,7 +908,29 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             };
             let old_interface = load_interface(old)?;
             let new_interface = load_interface(new)?;
-            let assessment = assess(&old_interface, &new_interface, policy);
+            let assessment = if let Some(path) = waiver_file {
+                let bytes = observatory_core::limits::read_bounded(
+                    std::fs::File::open(path).map_err(ObservatoryError::Io)?,
+                    1024 * 1024,
+                    "compatibility waiver file",
+                )?;
+                let waiver: observatory_compat::CompatibilityWaiverFile =
+                    serde_json::from_slice(&bytes).map_err(|error| {
+                        ObservatoryError::decode(format!(
+                            "invalid compatibility waiver JSON in `{}`: {error}",
+                            path.display()
+                        ))
+                    })?;
+                observatory_compat::assess_with_waivers(
+                    &old_interface,
+                    &new_interface,
+                    policy,
+                    &waiver,
+                    &observatory_audit::current_utc_date(),
+                )?
+            } else {
+                assess(&old_interface, &new_interface, policy)
+            };
             emit(format, cli.compact, "compat", &assessment, || {
                 print_compat(&assessment)
             })?;
@@ -887,7 +939,20 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
                 _ => ObservatoryExit::Success,
             })
         }
-        Command::Matrix { old, new } => {
+        Command::Matrix {
+            old,
+            new,
+            policy_files,
+        }
+        | Command::Compat {
+            command:
+                Some(CompatCommand::Matrix {
+                    old,
+                    new,
+                    policy_files,
+                }),
+            ..
+        } => {
             reject_two_stdin(old, new)?;
             let old_interface = load_interface(old)?;
             let new_interface = load_interface(new)?;
@@ -901,17 +966,28 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
                 &new_interface,
                 observatory_platform::CompatibilityPolicy::lenient(),
             );
+            let custom_policies = policy_files
+                .iter()
+                .map(|path| {
+                    observatory_platform::load_policy(path)
+                        .map(|policy| (path.display().to_string(), policy))
+                })
+                .collect::<Result<Vec<_>>>()?;
             let mut rows = Vec::new();
             for kind in observatory_diff::ChangeKind::ALL {
                 let strict_count = strict.diff.summary.by_kind.get(&kind).copied().unwrap_or(0);
                 if strict_count == 0 {
                     continue;
                 }
+                let has_substantive_change = strict.diff.changes.iter().any(|change| {
+                    change.kind == kind && change.severity != Severity::Informational
+                });
                 rows.push(serde_json::json!({
                     "kind": kind.as_str(),
                     "count": strict_count,
-                    "strict": if strict.policy.is_breaking(kind) { "breaking" } else { "note" },
-                    "lenient": if lenient.policy.is_breaking(kind) { "breaking" } else { "note" },
+                    "strict": if has_substantive_change && strict.policy.is_breaking(kind) { "breaking" } else { "note" },
+                    "lenient": if has_substantive_change && lenient.policy.is_breaking(kind) { "breaking" } else { "note" },
+                    "custom": custom_policies.iter().map(|(name, policy)| serde_json::json!({"policy": name, "blocks": has_substantive_change && policy.is_breaking(kind)})).collect::<Vec<_>>(),
                 }));
             }
             let payload = serde_json::json!({
@@ -920,9 +996,30 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
                 "lenient_status": lenient.status,
             });
             emit(format, cli.compact, "matrix", &payload, || {
-                println!("kind\tcount\tstrict\tlenient");
+                print!("kind\tcount\tstrict\tlenient");
+                for (name, _) in &custom_policies {
+                    print!("\t{name}");
+                }
+                println!();
                 for row in payload["rows"].as_array().into_iter().flatten() {
-                    println!("{}\t{}\t{}\t{}", row["kind"], row["count"], row["strict"], row["lenient"]);
+                    print!(
+                        "{}\t{}\t{}\t{}",
+                        row["kind"].as_str().unwrap_or_default(),
+                        row["count"],
+                        row["strict"].as_str().unwrap_or_default(),
+                        row["lenient"].as_str().unwrap_or_default()
+                    );
+                    for verdict in row["custom"].as_array().into_iter().flatten() {
+                        print!(
+                            "\t{}",
+                            if verdict["blocks"] == true {
+                                "breaking"
+                            } else {
+                                "note"
+                            }
+                        );
+                    }
+                    println!();
                 }
             })?;
             Ok(match strict.status {
@@ -964,11 +1061,15 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
                     ignore_custom_section,
                 )?
             };
-            let payload = serde_json::json!({
+            let mut payload = serde_json::json!({
                 "artifact_sha256": artifact,
                 "interface_sha256": interface,
-                "ignored_custom_sections": ignore_custom_section,
             });
+            if !ignore_custom_section.is_empty() {
+                payload["ignored_custom_sections"] = serde_json::json!(ignore_custom_section);
+                payload["interface_fingerprint_affected"] = serde_json::json!(false);
+                payload["artifact_framing"] = serde_json::json!("observatory:artifact:sections:v1");
+            }
             emit(format, cli.compact, "fingerprint", &payload, || {
                 print_fingerprint(&payload)
             })?;
@@ -1528,12 +1629,27 @@ fn load_interface(path: &Path) -> Result<ContractInterface> {
             observatory_core::limits::MAX_WASM_BYTES,
             &format!("interface JSON `{}`", path.display()),
         )?;
-        return serde_json::from_slice(&bytes).map_err(|error| {
+        let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
             ObservatoryError::decode(format!(
                 "invalid canonical interface JSON in `{}`: {error}",
                 path.display()
             ))
-        });
+        })?;
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../../docs/schemas/interface.schema.json"))
+                .map_err(|error| ObservatoryError::decode(error.to_string()))?;
+        let validator = jsonschema::validator_for(&schema)
+            .map_err(|error| ObservatoryError::decode(error.to_string()))?;
+        validator.validate(&value).map_err(|error| {
+            ObservatoryError::decode(format!(
+                "invalid interface JSON in `{}`: {error}",
+                path.display()
+            ))
+        })?;
+        let mut interface: ContractInterface = serde_json::from_value(value)
+            .map_err(|error| ObservatoryError::decode(error.to_string()))?;
+        interface.canonicalize();
+        return Ok(interface);
     }
     let bytes = load_wasm_input(path)?;
     ContractInterface::from_wasm(&bytes)
@@ -2137,6 +2253,19 @@ fn print_compat(assessment: &observatory_compat::CompatibilityAssessment) {
         CompatibilityStatus::Unknown => "unknown",
     };
     println!("status: {status}");
+    for outcome in &assessment.waivers {
+        println!(
+            "  waiver {} {}: {} (expires {})",
+            outcome.waiver.kind.as_str(),
+            outcome.waiver.path,
+            if outcome.matched {
+                "matched"
+            } else {
+                "unmatched"
+            },
+            outcome.waiver.expires
+        );
+    }
     for reason in &assessment.reasons {
         println!(
             "  {} {}",
@@ -2148,6 +2277,17 @@ fn print_compat(assessment: &observatory_compat::CompatibilityAssessment) {
 
 fn print_fingerprint(payload: &serde_json::Value) {
     println!("artifact_sha256: {}", payload["artifact_sha256"]);
+    if let Some(names) = payload["ignored_custom_sections"].as_array() {
+        println!(
+            "ignored_custom_sections: {}",
+            names
+                .iter()
+                .filter_map(|name| name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        println!("interface_fingerprint_affected: false");
+    }
     if let Some(interface) = payload["interface_sha256"].as_str() {
         println!("interface_sha256: {interface}");
     }

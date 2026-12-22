@@ -281,6 +281,8 @@ pub enum ApiErrorCode {
     BadRequest,
     /// Missing or invalid API key.
     Unauthorized,
+    /// The presented API key has expired.
+    KeyExpired,
     /// The key lacks the required permission.
     Forbidden,
     /// Unknown route.
@@ -326,6 +328,7 @@ impl ApiErrorCode {
         match code {
             "bad_request" => ApiErrorCode::BadRequest,
             "unauthorized" => ApiErrorCode::Unauthorized,
+            "key_expired" => ApiErrorCode::KeyExpired,
             "forbidden" => ApiErrorCode::Forbidden,
             "not_found" => ApiErrorCode::NotFound,
             "method_not_allowed" => ApiErrorCode::MethodNotAllowed,
@@ -353,6 +356,7 @@ impl ApiErrorCode {
         match self {
             ApiErrorCode::BadRequest => "bad_request",
             ApiErrorCode::Unauthorized => "unauthorized",
+            ApiErrorCode::KeyExpired => "key_expired",
             ApiErrorCode::Forbidden => "forbidden",
             ApiErrorCode::NotFound => "not_found",
             ApiErrorCode::MethodNotAllowed => "method_not_allowed",

@@ -17,7 +17,7 @@ use observatory_core::{
 use observatory_output::report;
 use observatory_platform::{
     authorize_with_scopes, validate_scopes, ApiKeyRecord, ApiKeyStore, AuditEvent, AuditLog,
-    AuthenticationFailure, AuthFailureReason, CompatibilityPolicy, JobQueue, KeyStore, Observatory,
+    AuthFailureReason, AuthenticationFailure, CompatibilityPolicy, JobQueue, KeyStore, Observatory,
     Permission, PlatformConfig, Principal, RateLimitReason, RateLimiter, Role, WebhookEvent,
     WebhookStore,
 };
@@ -672,7 +672,11 @@ impl Api {
         &self,
         request: &Request,
         now_secs: u64,
-    ) -> (Option<Principal>, Option<ApiError>, Option<AuthFailureReason>) {
+    ) -> (
+        Option<Principal>,
+        Option<ApiError>,
+        Option<AuthFailureReason>,
+    ) {
         let provided = request.header("x-api-key").map(str::to_string).or_else(|| {
             request
                 .header("authorization")

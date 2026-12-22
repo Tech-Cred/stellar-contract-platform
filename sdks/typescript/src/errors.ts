@@ -14,6 +14,7 @@ export const API_ERROR_CODES = [
   "verification",
   "internal",
   "unauthorized",
+  "key_expired",
   "forbidden",
   "bad_request",
   "not_found",

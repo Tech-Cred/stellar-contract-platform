@@ -442,20 +442,14 @@ impl ApiKeyStore {
                 AuthFailureReason::MalformedKey,
             ));
         }
-        let id = parts
-            .next()
-            .filter(|id| !id.is_empty())
-            .ok_or((
-                AuthenticationFailure::Invalid,
-                AuthFailureReason::MalformedKey,
-            ))?;
-        let secret = parts
-            .next()
-            .filter(|secret| !secret.is_empty())
-            .ok_or((
-                AuthenticationFailure::Invalid,
-                AuthFailureReason::MalformedKey,
-            ))?;
+        let id = parts.next().filter(|id| !id.is_empty()).ok_or((
+            AuthenticationFailure::Invalid,
+            AuthFailureReason::MalformedKey,
+        ))?;
+        let secret = parts.next().filter(|secret| !secret.is_empty()).ok_or((
+            AuthenticationFailure::Invalid,
+            AuthFailureReason::MalformedKey,
+        ))?;
         let record = self.keys.get(id).ok_or((
             AuthenticationFailure::Invalid,
             AuthFailureReason::UnknownKey,
@@ -506,7 +500,9 @@ impl ApiKeyStore {
         provided: &str,
         now_secs: u64,
     ) -> std::result::Result<Principal, AuthenticationFailure> {
-        let record = self.check_presented_key(provided, now_secs).map_err(|(failure, _)| failure)?;
+        let record = self
+            .check_presented_key(provided, now_secs)
+            .map_err(|(failure, _)| failure)?;
         self.record_last_used(record, now_secs);
         Ok(Principal {
             key_id: record.id.clone(),
@@ -534,7 +530,9 @@ impl ApiKeyStore {
         provided: &str,
         now_secs: u64,
     ) -> std::result::Result<Principal, AuthFailureReason> {
-        let record = self.check_presented_key(provided, now_secs).map_err(|(_, reason)| reason)?;
+        let record = self
+            .check_presented_key(provided, now_secs)
+            .map_err(|(_, reason)| reason)?;
         self.record_last_used(record, now_secs);
         Ok(Principal {
             key_id: record.id.clone(),

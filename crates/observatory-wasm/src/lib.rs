@@ -481,9 +481,9 @@ pub fn artifact_fingerprint(bytes: &[u8]) -> String {
 
 /// Compute an artifact fingerprint while excluding named custom sections.
 ///
-/// The framing includes every retained byte in module order and a length
-/// prefix for each retained range, making the result deterministic without
-/// rewriting or mutating the WASM module.
+/// The framing uses a domain tag, the module header, and each retained section's
+/// ID, little-endian 64-bit payload length, and payload in module order.
+/// Original LEB128 length prefixes are omitted; the input is never mutated.
 pub fn artifact_fingerprint_ignoring_custom_sections(
     bytes: &[u8],
     ignored: &[String],
@@ -501,31 +501,43 @@ pub fn artifact_fingerprint_ignoring_custom_sections(
             )));
         }
     }
-    let mut ranges = Vec::new();
+    if ignored.is_empty() {
+        return Ok(artifact_fingerprint(bytes));
+    }
+    if bytes.len() > MAX_WASM_BYTES || !bytes.starts_with(b"\0asm\x01\0\0\0") {
+        return Err(ObservatoryError::invalid(
+            "expected a bounded core WASM module",
+        ));
+    }
     for payload in Parser::new(0).parse_all(bytes) {
-        let payload = payload.map_err(|error| ObservatoryError::wasm(error.to_string()))?;
-        if let Payload::CustomSection(section) = payload {
-            if ignored_names.contains(section.name()) {
-                let range = section.range();
-                ranges.push(range.start as usize..range.end as usize);
+        payload.map_err(|error| ObservatoryError::wasm(error.to_string()))?;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"observatory:artifact:sections:v1\0");
+    hasher.update(&bytes[..8]);
+    let mut reader = wasmparser::BinaryReader::new(&bytes[8..], 8);
+    while !reader.eof() {
+        let id = reader
+            .read_u8()
+            .map_err(|e| ObservatoryError::wasm(e.to_string()))?;
+        let length = reader
+            .read_var_u32()
+            .map_err(|e| ObservatoryError::wasm(e.to_string()))? as usize;
+        let payload = reader
+            .read_bytes(length)
+            .map_err(|e| ObservatoryError::wasm(e.to_string()))?;
+        if id == 0 {
+            let mut custom = wasmparser::BinaryReader::new(payload, 0);
+            let name = custom
+                .read_string()
+                .map_err(|e| ObservatoryError::wasm(e.to_string()))?;
+            if ignored_names.contains(name) {
+                continue;
             }
         }
-    }
-    ranges.sort_unstable_by_key(|range| range.start);
-    let mut hasher = Sha256::new();
-    let mut cursor = 0usize;
-    for range in ranges {
-        if range.start > cursor {
-            let bytes = &bytes[cursor..range.start];
-            hasher.update((bytes.len() as u64).to_le_bytes());
-            hasher.update(bytes);
-        }
-        cursor = cursor.max(range.end);
-    }
-    if cursor < bytes.len() {
-        let bytes = &bytes[cursor..];
-        hasher.update((bytes.len() as u64).to_le_bytes());
-        hasher.update(bytes);
+        hasher.update([id]);
+        hasher.update((payload.len() as u64).to_le_bytes());
+        hasher.update(payload);
     }
     Ok(hex::encode(hasher.finalize()))
 }
@@ -798,6 +810,24 @@ mod tests {
         let b = artifact_fingerprint(&module_with_custom_section("x", &[1]));
         assert_ne!(a, b);
         assert_eq!(a.len(), 64);
+    }
+
+    #[test]
+    fn ignored_sections_do_not_affect_digest_even_when_sizes_change() {
+        let a = module_with_custom_section("metadata", &[1]);
+        let b = module_with_custom_section("metadata", &[2; 200]);
+        let ignored = vec!["metadata".to_string()];
+        assert_eq!(
+            artifact_fingerprint_ignoring_custom_sections(&a, &ignored).unwrap(),
+            artifact_fingerprint_ignoring_custom_sections(&b, &ignored).unwrap()
+        );
+        assert_ne!(artifact_fingerprint(&a), artifact_fingerprint(&b));
+        assert_eq!(
+            artifact_fingerprint_ignoring_custom_sections(&a, &[]).unwrap(),
+            artifact_fingerprint(&a)
+        );
+        assert!(artifact_fingerprint_ignoring_custom_sections(&a, &[String::new()]).is_err());
+        assert!(artifact_fingerprint_ignoring_custom_sections(&a, &vec!["x".into(); 65]).is_err());
     }
 
     #[test]

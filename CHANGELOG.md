@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- CLI: diff stored canonical interface JSON against JSON or WASM (#211).
+- Compatibility: explicit, versioned temporary waivers with mandatory reasons,
+  calendar-validated expiry dates, and matched/unmatched reporting (#217).
+- CLI: compare strict and lenient verdicts with `compat matrix` (#218).
+- Fingerprinting: repeatable custom-section exclusions with documented section
+  framing and an unchanged interface digest (#221).
+
 - Output: CLI and API JSON envelopes include producer metadata (`tool`,
   `version`, `schema_version`, `kind`), including error reports. The library
   exposes `report_with_version` and `ErrorReport::from_error_with_version` for

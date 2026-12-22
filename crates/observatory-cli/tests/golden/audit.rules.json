@@ -56,6 +56,12 @@
         "id": "artifact.truncated-report"
       },
       {
+        "default_severity": "WARN",
+        "description": "Defined linear memory declares no maximum page limit",
+        "experimental": true,
+        "id": "artifact.unbounded-memory"
+      },
+      {
         "default_severity": "ERROR",
         "description": "Event declares more than two prefix topics",
         "experimental": false,
