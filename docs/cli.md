@@ -8,9 +8,9 @@ stellar-contract-platform [OPTIONS] <COMMAND>
 
 | Option | Description |
 | ------ | ----------- |
-| `--json` | Emit a machine-readable JSON report envelope. Equivalent to `--format json`; when both are given, `--json` wins. |
-| `--format <human\|json\|sarif>` | Output format; defaults to `human`. `text` is accepted as an alias for `human`. `sarif` is accepted only by `inspect --security`. |
-| `--compact` | With JSON output, emit each report as a single compact line ending in one newline. Requires `--json` or `--format json`; rejected for text and SARIF output. Pretty JSON remains the default. |
+| `--json` | Emit machine-readable JSON. Most commands use a report envelope; `interface` emits the canonical interface document directly. Equivalent to `--format json`; when both are given, `--json` wins. |
+| `--format <human\|json\|sarif>` | Output format; defaults to `human`, except `interface` defaults to canonical JSON. `text` is accepted as an alias for `human`. `sarif` is accepted only by `inspect --security`. |
+| `--compact` | With JSON output, emit compact JSON ending in one newline. Requires `--json` or `--format json`; rejected for text and SARIF output. Pretty JSON remains the default. |
 | `--output <FILE>` | Write the primary command report atomically to `FILE` instead of stdout. Supports human, JSON, SARIF, and JUnit reports. Diagnostics stay on stderr and stdout stays empty. Rejected for `api serve`, directories, and symlink targets. |
 | `--config <FILE>` | Project configuration file; discovered automatically when omitted. |
 | `--profile <NAME>` | Select a per-network configuration profile. See [configuration.md](configuration.md#per-network-profiles). |
@@ -45,7 +45,7 @@ has no report and rejects `--output`.
 
 ### Reading WASM from stdin (`-`)
 
-Commands that accept a WASM artifact path (`inspect`, `spec`, `fingerprint`,
+Commands that accept a WASM artifact path (`inspect`, `spec`, `interface`, `fingerprint`,
 `verify artifact`, `verify interface`, and `repro`) also accept `-` to read the
 artifact bytes from standard input, so build output can be piped directly:
 
@@ -106,6 +106,16 @@ In human output, documentation strings carried by the specification are
 rendered for functions and types, and for the type and per-field/case members
 printed by `--type`. Documentation is omitted when empty; nothing is invented.
 The `--json` output is unchanged.
+
+### `interface <WASM>`
+
+Extracts the canonical interface from the WASM contract specification. With no
+format option, it prints the canonical interface JSON document directly (not a
+report envelope), matching `docs/schemas/interface.schema.json`. Use
+`--format human` for counts by entity kind and the interface fingerprint.
+`--compact` selects compact JSON; pretty JSON is otherwise used. The command
+also accepts `-` for stdin and the global `--config`, `--profile`, and
+`--output` options.
 
 ### `events [<FILE>] [--rpc-fixture <FILE>] [--rpc-url <URL>] [--network <NET>] [--contract <ID>] [--topic <TEXT>] [--type <TYPE>] [--from-ledger <LEDGER>] [--to-ledger <LEDGER>] [--limit <N>]`
 
@@ -316,7 +326,7 @@ Every `--json` report has the shape:
 
 ```json
 {
-  "schema_version": "1.0",
+  "schema_version": "1.1",
   "kind": "inspect",
   "tool": "stellar-contract-platform",
   "version": "0.1.0",

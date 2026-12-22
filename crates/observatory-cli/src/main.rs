@@ -103,8 +103,8 @@ struct Cli {
     compact: bool,
 
     /// Output format.
-    #[arg(long, value_enum, default_value_t = FormatArg::Text, global = true)]
-    format: FormatArg,
+    #[arg(long, value_enum, global = true)]
+    format: Option<FormatArg>,
 
     /// Path to a project configuration file (`observatory.yml`/`.toml`/`.json`).
     #[arg(long, global = true, value_name = "FILE")]
@@ -168,6 +168,11 @@ enum Command {
         /// Restrict results to one entity kind.
         #[arg(long, value_enum, value_name = "KIND")]
         kind: Option<SpecKindArg>,
+    },
+    /// Extract the canonical contract interface from a WASM artifact.
+    Interface {
+        /// Path to a `.wasm` file, or `-` to read from stdin.
+        wasm: PathBuf,
     },
     /// Analyze contract events from a JSON fixture, mock `getEvents` page, or live RPC.
     Events {
@@ -600,6 +605,7 @@ fn command_name(command: &Command) -> &'static str {
     match command {
         Command::Inspect { .. } => "inspect",
         Command::Spec { .. } => "spec",
+        Command::Interface { .. } => "interface",
         Command::Events { .. } => "events",
         Command::Diff { .. } => "diff",
         Command::Compat { .. } => "compat",
@@ -765,13 +771,20 @@ fn init_tracing() {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let junit = !cli.json && matches!(cli.format, FormatArg::Junit);
+    let format_arg = cli.format.unwrap_or_else(|| {
+        if matches!(&cli.command, Command::Interface { .. }) {
+            FormatArg::Json
+        } else {
+            FormatArg::Text
+        }
+    });
+    let junit = !cli.json && matches!(format_arg, FormatArg::Junit);
     let format = if cli.json {
         OutputFormat::Json
     } else if junit {
         OutputFormat::Human
     } else {
-        cli.format.into()
+        format_arg.into()
     };
     if cli.output.is_some() {
         begin_report_capture();
@@ -987,6 +1000,32 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             emit(format, cli.compact, "spec", &payload, || {
                 print_spec(&spec, &summary)
             })?;
+            Ok(ObservatoryExit::Success)
+        }
+        Command::Interface { wasm } => {
+            let bytes = load_wasm_input(wasm)?;
+            let interface = ContractInterface::from_wasm(&bytes)?;
+            if format == OutputFormat::Json {
+                let document = if cli.compact {
+                    interface.canonical_json()?
+                } else {
+                    serde_json::to_vec_pretty(&interface).map_err(|error| {
+                        ObservatoryError::internal(format!("interface serialization: {error}"))
+                    })?
+                };
+                write_report_bytes(&document);
+                write_report_bytes(b"\n");
+            } else {
+                println!("schema_version: {}", interface.schema_version);
+                println!("functions: {}", interface.functions.len());
+                println!("structs: {}", interface.structs.len());
+                println!("unions: {}", interface.unions.len());
+                println!("enums: {}", interface.enums.len());
+                println!("error_enums: {}", interface.error_enums.len());
+                println!("events: {}", interface.events.len());
+                println!("total_entities: {}", interface.entity_count());
+                println!("fingerprint: {}", interface.fingerprint()?);
+            }
             Ok(ObservatoryExit::Success)
         }
         Command::Events {

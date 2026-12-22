@@ -13,7 +13,7 @@ optional `tool` and `version` producer metadata and optional RPC fields. Each
 value has a separate job:
 
 - `schema_version` identifies the report envelope and payload schema. It comes
-  from `observatory_core::SCHEMA_VERSION` and is currently `1.0`. Schema
+  from `observatory_core::SCHEMA_VERSION` and is currently `1.1`. Schema
   documents under `docs/schemas/` repeat it as a `const` in their
   `schema_version` property. The tests in `crates/observatory-output` assert
   that every schema's `const` matches `SCHEMA_VERSION` and that each report kind

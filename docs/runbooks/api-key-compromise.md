@@ -117,7 +117,7 @@ Expected success response (`200`):
 
 ```json
 {
-  "schema_version": "1.0",
+  "schema_version": "1.1",
   "kind": "api_key_revoked",
   "tool": "stellar-contract-platform",
   "version": "0.1.0",

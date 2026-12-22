@@ -23,7 +23,7 @@
     "total": 1
   },
   "kind": "events",
-  "schema_version": "1.0",
+  "schema_version": "1.1",
   "tool": "stellar-contract-platform",
   "version": "<version>"
 }

@@ -68,6 +68,8 @@ pub enum ChangeKind {
     /// One or more cases were added to an existing enum or error enum.
     #[serde(alias = "type_enum_case_added")]
     EnumCaseAdded,
+    /// One or more existing enum case discriminant values changed.
+    EnumCaseValueChanged,
     /// An event was added.
     EventAdded,
     /// An event was removed.
@@ -81,7 +83,7 @@ pub enum ChangeKind {
 
 impl ChangeKind {
     /// Every change kind, in stable declaration order.
-    pub const ALL: [ChangeKind; 13] = [
+    pub const ALL: [ChangeKind; 14] = [
         ChangeKind::FunctionAdded,
         ChangeKind::FunctionRemoved,
         ChangeKind::FunctionChanged,
@@ -91,6 +93,7 @@ impl ChangeKind {
         ChangeKind::TypeRenamed,
         ChangeKind::TypeChanged,
         ChangeKind::EnumCaseAdded,
+        ChangeKind::EnumCaseValueChanged,
         ChangeKind::EventAdded,
         ChangeKind::EventRemoved,
         ChangeKind::EventRenamed,
@@ -110,6 +113,7 @@ impl ChangeKind {
             ChangeKind::TypeRenamed => "type_renamed",
             ChangeKind::TypeChanged => "type_changed",
             ChangeKind::EnumCaseAdded => "enum_case_added",
+            ChangeKind::EnumCaseValueChanged => "enum_case_value_changed",
             ChangeKind::EventAdded => "event_added",
             ChangeKind::EventRemoved => "event_removed",
             ChangeKind::EventRenamed => "event_renamed",
@@ -128,10 +132,11 @@ impl ChangeKind {
             ChangeKind::TypeChanged => 6,
             ChangeKind::TypeAdded => 7,
             ChangeKind::EnumCaseAdded => 8,
-            ChangeKind::EventRemoved => 9,
-            ChangeKind::EventRenamed => 10,
-            ChangeKind::EventChanged => 11,
-            ChangeKind::EventAdded => 12,
+            ChangeKind::EnumCaseValueChanged => 9,
+            ChangeKind::EventRemoved => 10,
+            ChangeKind::EventRenamed => 11,
+            ChangeKind::EventChanged => 12,
+            ChangeKind::EventAdded => 13,
         }
     }
 }
@@ -720,17 +725,29 @@ fn diff_types(old: &ContractInterface, new: &ContractInterface, out: &mut Vec<Ch
     for (name, old_entry) in &old_types {
         if let Some(new_entry) = new_types.get(name) {
             if old_entry.render != new_entry.render {
-                let (kind, detail) = match enum_case_additions(old_entry, new_entry) {
-                    Some(added) => (
-                        ChangeKind::EnumCaseAdded,
-                        format!(
-                            "{} `{name}` added {}",
-                            old_entry.class.label(),
-                            render_added_cases(&added)
-                        ),
-                    ),
-                    None => (ChangeKind::TypeChanged, format!("type `{name}` changed")),
-                };
+                let (kind, detail) =
+                    if let Some(changed) = enum_case_value_changes(old_entry, new_entry) {
+                        (
+                            ChangeKind::EnumCaseValueChanged,
+                            format!(
+                                "{} `{name}` changed case value(s): {}",
+                                old_entry.class.label(),
+                                render_changed_case_values(&changed)
+                            ),
+                        )
+                    } else {
+                        match enum_case_additions(old_entry, new_entry) {
+                            Some(added) => (
+                                ChangeKind::EnumCaseAdded,
+                                format!(
+                                    "{} `{name}` added {}",
+                                    old_entry.class.label(),
+                                    render_added_cases(&added)
+                                ),
+                            ),
+                            None => (ChangeKind::TypeChanged, format!("type `{name}` changed")),
+                        }
+                    };
                 out.push(Change {
                     kind,
                     severity: Severity::Breaking,
@@ -1056,6 +1073,27 @@ fn enum_case_pairs(cases: &[observatory_spec::SpecEnumCase]) -> Vec<(String, u32
         .collect()
 }
 
+fn enum_case_value_changes(old: &TypeEntry, new: &TypeEntry) -> Option<Vec<(String, u32, u32)>> {
+    if old.class != new.class
+        || !matches!(old.class, TypeClass::Enum | TypeClass::ErrorEnum)
+        || old.enum_cases.len() != new.enum_cases.len()
+    {
+        return None;
+    }
+
+    let mut changes = Vec::new();
+    for (old_name, old_value) in &old.enum_cases {
+        let (_, new_value) = new
+            .enum_cases
+            .iter()
+            .find(|(new_name, _)| new_name == old_name)?;
+        if old_value != new_value {
+            changes.push((old_name.clone(), *old_value, *new_value));
+        }
+    }
+    (!changes.is_empty()).then_some(changes)
+}
+
 /// Return the cases added to an enum, or `None` when the change is not purely
 /// additive to an enum (a removal, value change, reordering, or kind change).
 fn enum_case_additions(old: &TypeEntry, new: &TypeEntry) -> Option<Vec<(String, u32)>> {
@@ -1093,6 +1131,14 @@ fn render_added_cases(cases: &[(String, u32)]) -> String {
     } else {
         format!("cases {rendered}")
     }
+}
+
+fn render_changed_case_values(changes: &[(String, u32, u32)]) -> String {
+    changes
+        .iter()
+        .map(|(name, old, new)| format!("`{name}` from {old} to {new}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn docs_key(doc: &str, parts: &[String]) -> String {
@@ -1958,12 +2004,32 @@ mod tests {
     }
 
     #[test]
-    fn enum_value_change_is_not_an_enum_case_addition() {
+    fn enum_value_change_has_a_dedicated_change_kind() {
         let old = interface(vec![spec_enum("Status", &[("Active", 0)])]);
         let new = interface(vec![spec_enum("Status", &[("Active", 1)])]);
         let result = diff(&old, &new);
         assert_eq!(result.changes.len(), 1);
-        assert_eq!(result.changes[0].kind, ChangeKind::TypeChanged);
+        let change = &result.changes[0];
+        assert_eq!(change.kind, ChangeKind::EnumCaseValueChanged);
+        assert_eq!(change.kind.as_str(), "enum_case_value_changed");
+        assert_eq!(
+            serde_json::to_value(change.kind).unwrap(),
+            "enum_case_value_changed"
+        );
+        assert_eq!(change.severity, Severity::Breaking);
+        assert_eq!(change.path, "type::Status");
+        assert!(change.detail.contains("`Active` from 0 to 1"));
+    }
+
+    #[test]
+    fn error_enum_value_change_has_a_dedicated_change_kind() {
+        let old = interface(vec![spec_error_enum("Failure", &[("Denied", 1)])]);
+        let new = interface(vec![spec_error_enum("Failure", &[("Denied", 2)])]);
+        let result = diff(&old, &new);
+        assert_eq!(result.changes.len(), 1);
+        assert_eq!(result.changes[0].kind, ChangeKind::EnumCaseValueChanged);
+        assert_eq!(result.changes[0].severity, Severity::Breaking);
+        assert_eq!(result.changes[0].path, "type::Failure");
     }
 
     #[test]

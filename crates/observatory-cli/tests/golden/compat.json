@@ -24,6 +24,7 @@
     "policy": {
       "rules": {
         "enum_case_added": "breaking",
+        "enum_case_value_changed": "breaking",
         "event_added": "note",
         "event_changed": "breaking",
         "event_removed": "breaking",
@@ -49,7 +50,7 @@
     "status": "incompatible"
   },
   "kind": "compat",
-  "schema_version": "1.0",
+  "schema_version": "1.1",
   "tool": "stellar-contract-platform",
   "version": "<version>"
 }

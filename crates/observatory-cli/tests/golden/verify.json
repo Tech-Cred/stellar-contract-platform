@@ -8,7 +8,7 @@
     "status": "MATCH"
   },
   "kind": "verify",
-  "schema_version": "1.0",
+  "schema_version": "1.1",
   "tool": "stellar-contract-platform",
   "version": "<version>"
 }
