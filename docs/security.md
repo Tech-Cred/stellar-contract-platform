@@ -78,6 +78,49 @@ this document: one line per rule with its id, default severity (`WARN` or
 registry order is deterministic and sorted by rule id. `--quiet` omits the text
 heading and summary counts.
 
+### Finding model and JSON output
+
+Every finding describes a **potential issue**, never a confirmed vulnerability,
+and uses non-accusatory wording. Each finding carries:
+
+- `id`: stable rule id from the table above.
+- `severity`: `WARN` or `ERROR` (configuration may override the default).
+- `confidence`: `LOW`, `MEDIUM`, or `HIGH`, indicating how directly the input
+  supports the finding. Experimental heuristics that can produce false
+  positives (for example `naming.mixed-script` and `naming.zero-width`) report
+  `LOW`.
+- `message`: human-readable explanation of the potential issue.
+- `evidence`: the concrete observation from the interface or artifact that
+  produced the finding.
+- `recommendation`: a suggested next step for a reviewer.
+- `path`: stable location such as `function::transfer`, or `null`.
+- `experimental`: whether the rule is experimental and excluded by default.
+
+In `--json` output the audit report appears under `data.audit` in an
+`inspect --security` envelope (or under `data` in a `security` envelope), for
+example:
+
+```json
+{
+  "status": "WARN",
+  "findings": [
+    {
+      "id": "artifact.no-code",
+      "severity": "WARN",
+      "confidence": "HIGH",
+      "message": "module contains no code section",
+      "evidence": "inspected module reports 0 code section bytes",
+      "recommendation": "Confirm the artifact is the deployable contract build.",
+      "path": null,
+      "experimental": false
+    }
+  ]
+}
+```
+
+The JSON Schema for the envelope is `docs/schemas/security.schema.json`. All new
+fields are populated by every rule; `confidence` is `UPPERCASE` in JSON.
+
 ### Configuration
 
 `inspect --security` reads the `audit` block from the project configuration:
@@ -256,8 +299,9 @@ document for code-scanning dashboards:
   with a short description, `help.text`, a `helpUri` pointing at the rule's
   anchor in this document, and a `defaultConfiguration.level` mapped from the
   audit severity (`ERROR` to `error`, `WARN` to `warning`).
-- `results` carry `ruleId`, `level`, `message.text`, and a `locations` entry
-  with the finding path when one is recorded.
+- `results` carry `ruleId`, `level`, `message.text`, a `properties` object with
+  the finding's `severity`, `confidence`, `evidence`, and `recommendation`, and
+  a `locations` entry with the finding path when one is recorded.
 - Rules and results are sorted, so the same report produces the same document.
 - When rule filters are used, `runs[0].properties.rule_filter` records the
   effective filter metadata and only filtered findings are emitted.

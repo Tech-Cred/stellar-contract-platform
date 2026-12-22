@@ -37,15 +37,37 @@ pub enum FindingSeverity {
     Error,
 }
 
+/// Confidence that a finding describes a real potential issue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum FindingConfidence {
+    /// Heuristic signal that may be a false positive in some contexts.
+    Low,
+    /// Likely relevant, with some contextual caveats.
+    Medium,
+    /// Directly observed from deterministic input inspection.
+    High,
+}
+
 /// A single audit finding.
+///
+/// Findings describe potential issues observed in untrusted input. They never
+/// claim a confirmed vulnerability; wording is non-accusatory and each finding
+/// includes the evidence that produced it and a recommended next step.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {
     /// Stable rule id, for example `interface.empty-name`.
     pub id: String,
     /// Severity.
     pub severity: FindingSeverity,
-    /// Human-readable explanation.
+    /// Confidence that the finding reflects a real potential issue.
+    pub confidence: FindingConfidence,
+    /// Human-readable explanation of the potential issue.
     pub message: String,
+    /// Concrete observation from the input that supports the finding.
+    pub evidence: String,
+    /// Suggested next step for a reviewer.
+    pub recommendation: String,
     /// Optional stable path.
     pub path: Option<String>,
     /// Whether the rule is experimental.
@@ -899,6 +921,12 @@ pub fn to_sarif(report: &AuditReport) -> serde_json::Value {
                 "ruleId": finding.id,
                 "level": sarif_level(finding.severity),
                 "message": { "text": finding.message },
+                "properties": {
+                    "severity": finding.severity,
+                    "confidence": finding.confidence,
+                    "evidence": finding.evidence,
+                    "recommendation": finding.recommendation,
+                },
             });
             if let Some(path) = &finding.path {
                 result["locations"] = serde_json::json!([
@@ -1324,6 +1352,13 @@ pub fn audit_interface(interface: &ContractInterface) -> AuditReport {
                 SpecSeverity::Warning => FindingSeverity::Warn,
                 SpecSeverity::Info => FindingSeverity::Warn,
             },
+            confidence: match issue.severity {
+                SpecSeverity::Info => FindingConfidence::Medium,
+                SpecSeverity::Error | SpecSeverity::Warning => FindingConfidence::High,
+            },
+            evidence: format!("specification validation reported: {}", issue.message),
+            recommendation: "Review the specification entry and regenerate the interface metadata."
+                .to_string(),
             message: issue.message,
             path: None,
             experimental: false,
@@ -1334,7 +1369,18 @@ pub fn audit_interface(interface: &ContractInterface) -> AuditReport {
         findings.push(Finding {
             id: "interface.no-functions".to_string(),
             severity: FindingSeverity::Warn,
+            confidence: FindingConfidence::Medium,
             message: "interface declares types or events but no functions".to_string(),
+            evidence: format!(
+                "interface has 0 functions, {} types, and {} events",
+                interface.structs.len()
+                    + interface.unions.len()
+                    + interface.enums.len()
+                    + interface.error_enums.len(),
+                interface.events.len()
+            ),
+            recommendation: "Confirm the interface is complete and that no entry points are missing."
+                .to_string(),
             path: None,
             experimental: true,
         });
@@ -1344,7 +1390,11 @@ pub fn audit_interface(interface: &ContractInterface) -> AuditReport {
         findings.push(Finding {
             id: "interface.empty".to_string(),
             severity: FindingSeverity::Warn,
+            confidence: FindingConfidence::Medium,
             message: "interface declares no public entities".to_string(),
+            evidence: "interface has 0 functions, 0 types, and 0 events".to_string(),
+            recommendation: "Confirm an embedded or external interface is expected for this artifact."
+                .to_string(),
             path: None,
             experimental: true,
         });
@@ -1355,7 +1405,11 @@ pub fn audit_interface(interface: &ContractInterface) -> AuditReport {
             findings.push(Finding {
                 id: "function.empty-name".to_string(),
                 severity: FindingSeverity::Error,
+                confidence: FindingConfidence::High,
                 message: "a function has an empty name".to_string(),
+                evidence: "declared function name is empty after trimming whitespace".to_string(),
+                recommendation: "Give the function a non-empty name or remove the declaration."
+                    .to_string(),
                 path: Some("function::".to_string()),
                 experimental: false,
             });
@@ -1371,10 +1425,17 @@ pub fn audit_interface(interface: &ContractInterface) -> AuditReport {
                 findings.push(Finding {
                     id: "function.duplicate-param".to_string(),
                     severity: FindingSeverity::Warn,
+                    confidence: FindingConfidence::Medium,
                     message: format!(
                         "function `{}` has duplicate parameter name `{}`",
                         function.name, pair[0]
                     ),
+                    evidence: format!(
+                        "function `{}` declares parameter `{}` more than once",
+                        function.name, pair[0]
+                    ),
+                    recommendation: "Rename the duplicated parameter so generated clients and docs are unambiguous."
+                        .to_string(),
                     path: Some(format!("function::{}", function.name)),
                     experimental: true,
                 });
@@ -1385,10 +1446,17 @@ pub fn audit_interface(interface: &ContractInterface) -> AuditReport {
                 findings.push(Finding {
                     id: "function.unknown-type".to_string(),
                     severity: FindingSeverity::Error,
+                    confidence: FindingConfidence::High,
                     message: format!(
                         "function `{}` parameter `{}` references an unknown type",
                         function.name, input.name
                     ),
+                    evidence: format!(
+                        "parameter `{}` of function `{}` refers to a type with no declaration",
+                        input.name, function.name
+                    ),
+                    recommendation: "Declare the referenced type in the interface or correct the parameter type."
+                        .to_string(),
                     path: Some(format!("function::{}", function.name)),
                     experimental: false,
                 });
@@ -1399,10 +1467,17 @@ pub fn audit_interface(interface: &ContractInterface) -> AuditReport {
                 findings.push(Finding {
                     id: "function.unknown-type".to_string(),
                     severity: FindingSeverity::Error,
+                    confidence: FindingConfidence::High,
                     message: format!(
                         "function `{}` return type references an unknown type",
                         function.name
                     ),
+                    evidence: format!(
+                        "return type of function `{}` refers to a type with no declaration",
+                        function.name
+                    ),
+                    recommendation: "Declare the referenced type in the interface or correct the return type."
+                        .to_string(),
                     path: Some(format!("function::{}", function.name)),
                     experimental: false,
                 });
@@ -1415,11 +1490,19 @@ pub fn audit_interface(interface: &ContractInterface) -> AuditReport {
             findings.push(Finding {
                 id: "event.too-many-prefix-topics".to_string(),
                 severity: FindingSeverity::Error,
+                confidence: FindingConfidence::High,
                 message: format!(
                     "event `{}` declares {} prefix topics; the specification allows at most 2",
                     event.name,
                     event.prefix_topics.len()
                 ),
+                evidence: format!(
+                    "event `{}` declares {} prefix topics, above the limit of 2",
+                    event.name,
+                    event.prefix_topics.len()
+                ),
+                recommendation: "Reduce the event prefix topics to at most two."
+                    .to_string(),
                 path: Some(format!("event::{}", event.name)),
                 experimental: false,
             });
@@ -1429,10 +1512,17 @@ pub fn audit_interface(interface: &ContractInterface) -> AuditReport {
                 findings.push(Finding {
                     id: "type.unknown-type".to_string(),
                     severity: FindingSeverity::Error,
+                    confidence: FindingConfidence::High,
                     message: format!(
                         "event `{}` parameter `{}` references an unknown type",
                         event.name, param.name
                     ),
+                    evidence: format!(
+                        "parameter `{}` of event `{}` refers to a type with no declaration",
+                        param.name, event.name
+                    ),
+                    recommendation: "Declare the referenced type in the interface or correct the parameter type."
+                        .to_string(),
                     path: Some(format!("event::{}", event.name)),
                     experimental: false,
                 });
@@ -1444,7 +1534,11 @@ pub fn audit_interface(interface: &ContractInterface) -> AuditReport {
         findings.push(Finding {
             id: "interface.duplicate-function".to_string(),
             severity: FindingSeverity::Error,
+            confidence: FindingConfidence::High,
             message: format!("function `{name}` is declared more than once"),
+            evidence: format!("interface contains multiple declarations named `{name}`"),
+            recommendation: "Remove or rename the duplicate function declaration."
+                .to_string(),
             path: Some(format!("function::{name}")),
             experimental: false,
         });
@@ -1461,7 +1555,11 @@ pub fn audit_interface(interface: &ContractInterface) -> AuditReport {
         findings.push(Finding {
             id: "interface.duplicate-type".to_string(),
             severity: FindingSeverity::Error,
+            confidence: FindingConfidence::High,
             message: format!("type `{name}` is declared more than once"),
+            evidence: format!("interface contains multiple type declarations named `{name}`"),
+            recommendation: "Remove or rename the duplicate type declaration."
+                .to_string(),
             path: Some(format!("type::{name}")),
             experimental: false,
         });
@@ -1470,7 +1568,11 @@ pub fn audit_interface(interface: &ContractInterface) -> AuditReport {
         findings.push(Finding {
             id: "interface.duplicate-event".to_string(),
             severity: FindingSeverity::Error,
+            confidence: FindingConfidence::High,
             message: format!("event `{name}` is declared more than once"),
+            evidence: format!("interface contains multiple event declarations named `{name}`"),
+            recommendation: "Remove or rename the duplicate event declaration."
+                .to_string(),
             path: Some(format!("event::{name}")),
             experimental: false,
         });
@@ -1481,10 +1583,17 @@ pub fn audit_interface(interface: &ContractInterface) -> AuditReport {
             findings.push(Finding {
                 id: "type.duplicate-field".to_string(),
                 severity: FindingSeverity::Warn,
+                confidence: FindingConfidence::Medium,
                 message: format!(
                     "struct `{}` declares field `{name}` more than once",
                     item.name
                 ),
+                evidence: format!(
+                    "struct `{}` lists field `{name}` multiple times",
+                    item.name
+                ),
+                recommendation: "Rename or remove the duplicate struct field."
+                    .to_string(),
                 path: Some(format!("type::{}", item.name)),
                 experimental: true,
             });
@@ -1494,10 +1603,17 @@ pub fn audit_interface(interface: &ContractInterface) -> AuditReport {
                 findings.push(Finding {
                     id: "type.unknown-type".to_string(),
                     severity: FindingSeverity::Error,
+                    confidence: FindingConfidence::High,
                     message: format!(
                         "struct `{}` field `{}` references an unknown type",
                         item.name, field.name
                     ),
+                    evidence: format!(
+                        "field `{}` of struct `{}` refers to a type with no declaration",
+                        field.name, item.name
+                    ),
+                    recommendation: "Declare the referenced type in the interface or correct the field type."
+                        .to_string(),
                     path: Some(format!("type::{}", item.name)),
                     experimental: false,
                 });
@@ -1509,10 +1625,17 @@ pub fn audit_interface(interface: &ContractInterface) -> AuditReport {
             findings.push(Finding {
                 id: "type.duplicate-case".to_string(),
                 severity: FindingSeverity::Warn,
+                confidence: FindingConfidence::Medium,
                 message: format!(
                     "union `{}` declares case `{name}` more than once",
                     item.name
                 ),
+                evidence: format!(
+                    "union `{}` lists case `{name}` multiple times",
+                    item.name
+                ),
+                recommendation: "Rename or remove the duplicate union case."
+                    .to_string(),
                 path: Some(format!("type::{}", item.name)),
                 experimental: true,
             });
@@ -1526,10 +1649,17 @@ pub fn audit_interface(interface: &ContractInterface) -> AuditReport {
                 findings.push(Finding {
                     id: "type.unknown-type".to_string(),
                     severity: FindingSeverity::Error,
+                    confidence: FindingConfidence::High,
                     message: format!(
                         "union `{}` case `{}` references an unknown type",
                         item.name, case.name
                     ),
+                    evidence: format!(
+                        "case `{}` of union `{}` refers to a type with no declaration",
+                        case.name, item.name
+                    ),
+                    recommendation: "Declare the referenced type in the interface or correct the case type."
+                        .to_string(),
                     path: Some(format!("type::{}", item.name)),
                     experimental: false,
                 });
@@ -1551,7 +1681,14 @@ pub fn audit_interface(interface: &ContractInterface) -> AuditReport {
             findings.push(Finding {
                 id: "type.duplicate-case".to_string(),
                 severity: FindingSeverity::Warn,
+                confidence: FindingConfidence::Medium,
                 message: format!("enum `{}` declares case `{name}` more than once", item.0),
+                evidence: format!(
+                    "enum `{}` lists case `{name}` multiple times",
+                    item.0
+                ),
+                recommendation: "Rename or remove the duplicate enum case."
+                    .to_string(),
                 path: Some(format!("type::{}", item.0)),
                 experimental: true,
             });
@@ -1614,7 +1751,13 @@ fn naming_findings(interface: &ContractInterface) -> Vec<Finding> {
             findings.push(Finding {
                 id: "naming.zero-width".to_string(),
                 severity: FindingSeverity::Warn,
+                confidence: FindingConfidence::Low,
                 message: format!("name `{name}` contains zero-width or control characters"),
+                evidence: format!(
+                    "name `{name}` on `{path}` contains at least one zero-width, control, or bidirectional character"
+                ),
+                recommendation: "Review the identifier in context and confirm the unusual characters are intentional."
+                    .to_string(),
                 path: Some(path),
                 experimental: true,
             });
@@ -1623,9 +1766,15 @@ fn naming_findings(interface: &ContractInterface) -> Vec<Finding> {
             findings.push(Finding {
                 id: "naming.mixed-script".to_string(),
                 severity: FindingSeverity::Warn,
+                confidence: FindingConfidence::Low,
                 message: format!(
                     "name `{name}` mixes ASCII and non-ASCII letters (possible homoglyph)"
                 ),
+                evidence: format!(
+                    "name `{name}` on `{kind}::{name}` contains both ASCII and non-ASCII letters"
+                ),
+                recommendation: "Review the identifier to confirm the mixed-script name is intentional."
+                    .to_string(),
                 path: Some(format!("{kind}::{name}")),
                 experimental: true,
             });
@@ -1684,7 +1833,11 @@ pub fn audit_artifact(report: &WasmReport) -> AuditReport {
         findings.push(Finding {
             id: "artifact.no-code".to_string(),
             severity: FindingSeverity::Warn,
+            confidence: FindingConfidence::High,
             message: "module contains no code section".to_string(),
+            evidence: "inspected module reports 0 code section bytes".to_string(),
+            recommendation: "Confirm the artifact is the deployable contract build."
+                .to_string(),
             path: None,
             experimental: false,
         });
@@ -1693,7 +1846,12 @@ pub fn audit_artifact(report: &WasmReport) -> AuditReport {
         findings.push(Finding {
             id: "artifact.no-contract-spec".to_string(),
             severity: FindingSeverity::Warn,
+            confidence: FindingConfidence::Medium,
             message: "module has no `contractspecv0` section; it may not be a Soroban contract"
+                .to_string(),
+            evidence: "no `contractspecv0` custom section was observed in the module"
+                .to_string(),
+            recommendation: "Confirm whether the contract interface is embedded or distributed separately."
                 .to_string(),
             path: None,
             experimental: true,
@@ -1703,7 +1861,12 @@ pub fn audit_artifact(report: &WasmReport) -> AuditReport {
         findings.push(Finding {
             id: "artifact.truncated-report".to_string(),
             severity: FindingSeverity::Warn,
+            confidence: FindingConfidence::High,
             message: "import, export, or custom-section listing was truncated by limits"
+                .to_string(),
+            evidence: "the wasm inspector marked the report as truncated by parser limits"
+                .to_string(),
+            recommendation: "Review the artifact with a larger inspection bound if complete listings are required."
                 .to_string(),
             path: None,
             experimental: false,
@@ -1713,7 +1876,11 @@ pub fn audit_artifact(report: &WasmReport) -> AuditReport {
         findings.push(Finding {
             id: "artifact.no-memory".to_string(),
             severity: FindingSeverity::Warn,
+            confidence: FindingConfidence::Low,
             message: "module declares no linear memory".to_string(),
+            evidence: "inspected module lists 0 linear memories".to_string(),
+            recommendation: "Confirm the module is expected to omit linear memory."
+                .to_string(),
             path: None,
             experimental: true,
         });
@@ -1722,8 +1889,13 @@ pub fn audit_artifact(report: &WasmReport) -> AuditReport {
         findings.push(Finding {
             id: "artifact.memory64".to_string(),
             severity: FindingSeverity::Warn,
+            confidence: FindingConfidence::High,
             message: "module declares a 64-bit memory (memory64 proposal); Soroban \
                       contracts use 32-bit linear memory"
+                .to_string(),
+            evidence: "at least one declared linear memory has the memory64 flag set"
+                .to_string(),
+            recommendation: "Confirm the target runtime supports memory64; Soroban contracts normally target 32-bit memory."
                 .to_string(),
             path: None,
             experimental: true,
@@ -1734,7 +1906,14 @@ pub fn audit_artifact(report: &WasmReport) -> AuditReport {
             findings.push(Finding {
                 id: "artifact.unbounded-memory".to_string(),
                 severity: FindingSeverity::Warn,
+                confidence: FindingConfidence::Medium,
                 message: format!("defined memory {index} declares no maximum page limit"),
+                evidence: format!(
+                    "defined memory {index} declares initial size {} pages and no maximum",
+                    memory.initial_pages
+                ),
+                recommendation: "Declare a maximum page limit if the runtime or deployment policy expects a bounded memory envelope."
+                    .to_string(),
                 path: Some(format!("memory::{index}")),
                 experimental: true,
             });
@@ -1745,9 +1924,15 @@ pub fn audit_artifact(report: &WasmReport) -> AuditReport {
             findings.push(Finding {
                 id: "artifact.oversized-spec".to_string(),
                 severity: FindingSeverity::Warn,
+                confidence: FindingConfidence::Low,
                 message: format!(
                     "contract specification section is unusually large ({spec_bytes} bytes)"
                 ),
+                evidence: format!(
+                    "`contractspecv0` section size is {spec_bytes} bytes, above the 4 MiB heuristic threshold"
+                ),
+                recommendation: "Confirm the specification size is expected for the generated interface."
+                    .to_string(),
                 path: None,
                 experimental: true,
             });
@@ -1766,7 +1951,14 @@ pub fn audit_artifact(report: &WasmReport) -> AuditReport {
         findings.push(Finding {
             id: "artifact.metadata-without-contract-spec".to_string(),
             severity: FindingSeverity::Warn,
+            confidence: FindingConfidence::Medium,
             message: "module carries Soroban metadata but no `contractspecv0` section".to_string(),
+            evidence: format!(
+                "module contains Soroban metadata sections ({}) but no `contractspecv0` section",
+                metadata_sections.join(", ")
+            ),
+            recommendation: "Confirm the interface is distributed separately or regenerate the artifact with its contract specification."
+                .to_string(),
             path: None,
             experimental: true,
         });
@@ -1775,7 +1967,14 @@ pub fn audit_artifact(report: &WasmReport) -> AuditReport {
         findings.push(Finding {
             id: "artifact.metadata-without-code".to_string(),
             severity: FindingSeverity::Warn,
+            confidence: FindingConfidence::Medium,
             message: "module carries Soroban metadata but no code section".to_string(),
+            evidence: format!(
+                "module contains Soroban metadata sections ({}) but reports 0 code section bytes",
+                metadata_sections.join(", ")
+            ),
+            recommendation: "Confirm the artifact is complete and not a metadata-only intermediate build."
+                .to_string(),
             path: None,
             experimental: true,
         });
@@ -1787,7 +1986,11 @@ pub fn audit_artifact(report: &WasmReport) -> AuditReport {
             findings.push(Finding {
                 id: "artifact.duplicate-metadata-section".to_string(),
                 severity: FindingSeverity::Warn,
+                confidence: FindingConfidence::Medium,
                 message: format!("custom section `{name}` is declared more than once"),
+                evidence: format!("custom section `{name}` appears more than once in the module"),
+                recommendation: "Regenerate the artifact so each metadata section appears once."
+                    .to_string(),
                 path: Some(name.to_string()),
                 experimental: true,
             });
@@ -2313,7 +2516,10 @@ mod tests {
         Finding {
             id: id.to_string(),
             severity,
+            confidence: FindingConfidence::Medium,
             message: "test finding".to_string(),
+            evidence: "test evidence".to_string(),
+            recommendation: "test recommendation".to_string(),
             path: path.map(str::to_string),
             experimental: false,
         }
@@ -3035,7 +3241,10 @@ mod tests {
         let report = default.apply(AuditReport::from_findings(vec![Finding {
             id: "naming.mixed-script".to_string(),
             severity: FindingSeverity::Warn,
+            confidence: FindingConfidence::Low,
             message: "test".to_string(),
+            evidence: "test evidence".to_string(),
+            recommendation: "test recommendation".to_string(),
             path: None,
             experimental: true,
         }]));
