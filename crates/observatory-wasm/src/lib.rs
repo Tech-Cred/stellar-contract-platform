@@ -13,15 +13,15 @@ use std::path::Path;
 
 use observatory_core::hash::sha256_hex;
 use observatory_core::limits::{
-    MAX_CUSTOM_SECTIONS, MAX_DATA_SEGMENTS, MAX_ELEMENT_SEGMENTS, MAX_EXPORTS, MAX_IMPORTS,
-    MAX_MEMORIES, MAX_TABLES, MAX_WASM_BYTES,
+    MAX_CUSTOM_SECTIONS, MAX_DATA_SEGMENTS, MAX_ELEMENT_SEGMENTS, MAX_EXPORTS, MAX_GLOBALS,
+    MAX_IMPORTS, MAX_MEMORIES, MAX_TABLES, MAX_WASM_BYTES,
 };
 use observatory_core::{ObservatoryError, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use wasmparser::{
-    CompositeInnerType, ElementItems, ExternalKind, KnownCustom, Parser, Payload, TypeRef,
-    Validator,
+    CompositeInnerType, DataKind, ElementItems, ElementKind, ExternalKind, KnownCustom, Parser,
+    Payload, TypeRef, Validator,
 };
 
 /// Custom section name carrying the Soroban contract specification.
@@ -97,6 +97,34 @@ pub struct CustomSectionInfo {
     pub name: String,
     /// Payload size in bytes.
     pub size: usize,
+    /// Byte offset of the complete section in the artifact.
+    pub offset: u64,
+}
+
+/// Location and encoded size of a section in the original artifact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SectionInfo {
+    pub id: u8,
+    pub offset: u64,
+    pub size: u64,
+}
+
+/// A section the inspector cannot interpret as a supported core section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsupportedSectionInfo {
+    pub id: u8,
+    pub name: String,
+    pub offset: u64,
+    pub size: u64,
+}
+
+/// Global declaration summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalInfo {
+    /// Value type, for example `i32` or `externref`.
+    pub value_type: String,
+    /// Whether the global is mutable.
+    pub mutable: bool,
 }
 
 /// Memory declaration.
@@ -144,6 +172,11 @@ pub struct StartInfo {
 pub struct DataSegmentInfo {
     /// Payload size in bytes.
     pub size_bytes: usize,
+    /// Segment mode: `active` or `passive`.
+    pub mode: String,
+    /// Memory index for active segments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_index: Option<u32>,
 }
 
 /// A bounded summary of an element segment.
@@ -151,6 +184,11 @@ pub struct DataSegmentInfo {
 pub struct ElementSegmentInfo {
     /// Number of items in the segment.
     pub item_count: usize,
+    /// Segment mode: `active`, `passive`, or `declarative`.
+    pub mode: String,
+    /// Table index for active segments, when explicitly encoded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_index: Option<u32>,
 }
 
 /// A table declaration.
@@ -181,6 +219,11 @@ pub struct WasmReport {
     pub table_count: usize,
     /// Number of globals declared.
     pub global_count: usize,
+    /// Bounded global declarations.
+    pub globals: Vec<GlobalInfo>,
+    /// Declared data count section value, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_count: Option<usize>,
     /// Start section, when declared.
     pub start: Option<StartInfo>,
     /// Number of data segments declared.
@@ -201,6 +244,10 @@ pub struct WasmReport {
     pub exports: Vec<ExportInfo>,
     /// Custom sections in module order.
     pub custom_sections: Vec<CustomSectionInfo>,
+    /// All section locations in module order.
+    pub sections: Vec<SectionInfo>,
+    /// Unsupported or unknown proposal sections encountered during parsing.
+    pub unsupported_sections: Vec<UnsupportedSectionInfo>,
     /// Build provenance from the `producers` section, when present and valid.
     pub producers: Option<ProducersInfo>,
     /// Total byte size of the code section.
@@ -297,6 +344,7 @@ pub fn validate(bytes: &[u8]) -> Result<()> {
 /// Inspect a WASM module without executing it.
 pub fn inspect(bytes: &[u8]) -> Result<WasmReport> {
     check_module_preamble(bytes)?;
+    let sections = section_layout(bytes)?;
 
     let mut report = WasmReport {
         size_bytes: bytes.len(),
@@ -306,6 +354,8 @@ pub fn inspect(bytes: &[u8]) -> Result<WasmReport> {
         function_count: 0,
         table_count: 0,
         global_count: 0,
+        globals: Vec::new(),
+        data_count: None,
         start: None,
         data_segment_count: 0,
         data_segments: Vec::new(),
@@ -316,6 +366,8 @@ pub fn inspect(bytes: &[u8]) -> Result<WasmReport> {
         imports: Vec::new(),
         exports: Vec::new(),
         custom_sections: Vec::new(),
+        sections,
+        unsupported_sections: Vec::new(),
         producers: None,
         code_section_bytes: 0,
         has_contract_spec: false,
@@ -371,7 +423,21 @@ pub fn inspect(bytes: &[u8]) -> Result<WasmReport> {
                     });
                 }
             }
-            Payload::GlobalSection(reader) => report.global_count = reader.count() as usize,
+            Payload::GlobalSection(reader) => {
+                report.global_count = reader.count() as usize;
+                for global in reader {
+                    let global =
+                        global.map_err(|error| ObservatoryError::wasm(error.to_string()))?;
+                    if report.globals.len() >= MAX_GLOBALS {
+                        report.truncated = true;
+                        break;
+                    }
+                    report.globals.push(GlobalInfo {
+                        value_type: global.ty.content_type.to_string(),
+                        mutable: global.ty.mutable,
+                    });
+                }
+            }
             Payload::StartSection { func, .. } => {
                 report.start = Some(StartInfo {
                     function_index: func,
@@ -387,6 +453,15 @@ pub fn inspect(bytes: &[u8]) -> Result<WasmReport> {
                     }
                     report.data_segments.push(DataSegmentInfo {
                         size_bytes: data.data.len(),
+                        mode: match &data.kind {
+                            DataKind::Active { .. } => "active",
+                            DataKind::Passive => "passive",
+                        }
+                        .to_string(),
+                        memory_index: match data.kind {
+                            DataKind::Active { memory_index, .. } => Some(memory_index),
+                            DataKind::Passive => None,
+                        },
                     });
                 }
             }
@@ -403,9 +478,16 @@ pub fn inspect(bytes: &[u8]) -> Result<WasmReport> {
                         ElementItems::Functions(items) => items.count() as usize,
                         ElementItems::Expressions(_, items) => items.count() as usize,
                     };
-                    report
-                        .element_segments
-                        .push(ElementSegmentInfo { item_count });
+                    let (mode, table_index) = match element.kind {
+                        ElementKind::Active { table_index, .. } => ("active", table_index),
+                        ElementKind::Passive => ("passive", None),
+                        ElementKind::Declared => ("declarative", None),
+                    };
+                    report.element_segments.push(ElementSegmentInfo {
+                        item_count,
+                        mode: mode.to_string(),
+                        table_index,
+                    });
                 }
             }
             Payload::MemorySection(reader) => {
@@ -497,9 +579,20 @@ pub fn inspect(bytes: &[u8]) -> Result<WasmReport> {
                         report.truncated |= truncated;
                     }
                 }
-                report
-                    .custom_sections
-                    .push(CustomSectionInfo { name, size });
+                report.custom_sections.push(CustomSectionInfo {
+                    name,
+                    size,
+                    offset: section.range().start,
+                });
+            }
+            Payload::DataCountSection { count, .. } => report.data_count = Some(count as usize),
+            Payload::UnknownSection { id, range, .. } => {
+                report.unsupported_sections.push(UnsupportedSectionInfo {
+                    id,
+                    name: unsupported_section_name(id),
+                    offset: range.start,
+                    size: range.end.saturating_sub(range.start),
+                });
             }
             _ => {}
         }
@@ -509,7 +602,76 @@ pub fn inspect(bytes: &[u8]) -> Result<WasmReport> {
         return Err(ObservatoryError::wasm("missing or invalid WASM version"));
     }
 
+    if let Some(declared) = report.data_count {
+        if declared != report.data_segment_count {
+            return Err(ObservatoryError::wasm(format!(
+                "data count section declares {declared} segment(s), but the data section contains {}",
+                report.data_segment_count
+            )));
+        }
+    }
+
     Ok(report)
+}
+
+fn unsupported_section_name(id: u8) -> String {
+    match id {
+        13 => "tag".to_string(),
+        12 => "data_count".to_string(),
+        other => format!("unknown_{other}"),
+    }
+}
+
+fn section_layout(bytes: &[u8]) -> Result<Vec<SectionInfo>> {
+    let mut sections = Vec::new();
+    let mut cursor = 8usize;
+    while cursor < bytes.len() {
+        let offset = cursor;
+        let id = *bytes
+            .get(cursor)
+            .ok_or_else(|| ObservatoryError::wasm("truncated section id"))?;
+        cursor = cursor
+            .checked_add(1)
+            .ok_or_else(|| ObservatoryError::wasm("section offset overflow"))?;
+        let mut value = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let byte = *bytes
+                .get(cursor)
+                .ok_or_else(|| ObservatoryError::wasm("truncated section length"))?;
+            cursor = cursor
+                .checked_add(1)
+                .ok_or_else(|| ObservatoryError::wasm("section offset overflow"))?;
+            value = value
+                .checked_add(((byte & 0x7f) as u64) << shift)
+                .ok_or_else(|| ObservatoryError::wasm("section length overflow"))?;
+            if byte & 0x80 == 0 {
+                break;
+            }
+            shift = shift
+                .checked_add(7)
+                .ok_or_else(|| ObservatoryError::wasm("section length overflow"))?;
+            if shift >= 64 {
+                return Err(ObservatoryError::wasm("section length overflow"));
+            }
+        }
+        let end = cursor
+            .checked_add(
+                usize::try_from(value)
+                    .map_err(|_| ObservatoryError::wasm("section length overflow"))?,
+            )
+            .ok_or_else(|| ObservatoryError::wasm("section end overflow"))?;
+        if end > bytes.len() {
+            return Err(ObservatoryError::wasm("truncated section payload"));
+        }
+        sections.push(SectionInfo {
+            id,
+            offset: offset as u64,
+            size: (end - offset) as u64,
+        });
+        cursor = end;
+    }
+    Ok(sections)
 }
 
 /// A bounded hex dump of a custom section payload.
