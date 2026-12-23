@@ -7,7 +7,7 @@ each change a default severity. It never claims compatibility; that is
 ## Change kinds
 
 Functions: `function_added`, `function_removed`, `function_changed`, `function_renamed`.
-Types: `type_added`, `type_removed`, `type_changed`, `type_renamed`, `enum_case_added`.
+Types: `type_added`, `type_removed`, `type_changed`, `type_renamed`, `enum_case_added`, `union_case_added`.
 Events: `event_added`, `event_removed`, `event_changed`, `event_renamed`.
 
 ## Default severity rules
@@ -23,6 +23,7 @@ Events: `event_added`, `event_removed`, `event_changed`, `event_renamed`.
 | Type renamed (identical shape) | breaking |
 | Type definition changed | breaking |
 | Enum case added | breaking |
+| Union case added | breaking |
 | Type documentation only | informational |
 | Event added | non-breaking |
 | Event removed | breaking |
@@ -38,6 +39,18 @@ same relative order, and one or more new cases are present. The change detail
 names the added cases and carries the old and new renderings. A changed case
 value, removed case, reordered cases, or a change that switches between enum
 and error enum remains `type_changed` with breaking severity.
+
+## Union case additions
+
+A union change is reported as `union_case_added` only when the change is purely
+additive: every existing case keeps its name, payload types, and relative order,
+and one or more new cases are present. The change detail names the added cases
+and carries the old and new renderings. A union case addition is breaking by
+default because decoders that handle a closed set of cases may reject values
+carrying the new case. A changed payload, removed case, reordered cases, or a
+change that switches between union and another type kind remains `type_changed`.
+`compat` can relax `union_case_added` on its own without relaxing other type
+changes; see [compatibility.md](compatibility.md).
 
 ## Determinism
 

@@ -17,6 +17,7 @@
 //! | Renaming a type (identical shape) | incompatible |
 //! | Changing a type definition | incompatible |
 //! | Adding a case to an enum (or error enum) | incompatible |
+//! | Adding a case to a union | incompatible |
 //! | Removing an event | incompatible |
 //! | Renaming an event (identical shape) | incompatible |
 //! | Changing an event | incompatible |
@@ -31,6 +32,11 @@
 //! exhaustively (or decode a closed set of cases) can break when a new case
 //! appears. It has its own `enum_case_added` rule so projects whose consumers
 //! tolerate new cases can relax it without relaxing other type changes.
+//!
+//! Adding a union case is also breaking by default: decoders that exhaustively
+//! handle a closed set of union cases may reject values carrying the new case.
+//! It has its own `union_case_added` rule, relaxed independently of other type
+//! changes.
 //!
 //! If the baseline interface is empty there is nothing to compare against, so
 //! the status is [`CompatibilityStatus::Unknown`] rather than a false verdict.
@@ -87,9 +93,12 @@ const LEGACY_FIELDS: [&str; 6] = [
     "event_change_is_breaking",
 ];
 
-const OPTIONAL_LEGACY_FIELDS: [&str; 1] = ["enum_case_addition_is_breaking"];
+const OPTIONAL_LEGACY_FIELDS: [&str; 2] = [
+    "enum_case_addition_is_breaking",
+    "union_case_addition_is_breaking",
+];
 
-const POLICY_FIELDS: [&str; 8] = [
+const POLICY_FIELDS: [&str; 9] = [
     "rules",
     "function_removal_is_breaking",
     "signature_change_is_breaking",
@@ -98,6 +107,7 @@ const POLICY_FIELDS: [&str; 8] = [
     "event_removal_is_breaking",
     "event_change_is_breaking",
     "enum_case_addition_is_breaking",
+    "union_case_addition_is_breaking",
 ];
 
 /// Configuration of the compatibility rules.
@@ -132,8 +142,8 @@ impl Default for CompatibilityPolicy {
 
 impl CompatibilityPolicy {
     /// The default strict policy: removals, renames, and changes are breaking;
-    /// additions are notes, except enum case additions, which are breaking by
-    /// default.
+    /// additions are notes, except enum and union case additions, which are
+    /// breaking by default.
     #[must_use]
     pub fn strict() -> Self {
         let mut rules: BTreeMap<ChangeKind, ChangeAction> = ChangeKind::ALL
@@ -148,6 +158,7 @@ impl CompatibilityPolicy {
             ChangeKind::TypeRenamed,
             ChangeKind::TypeChanged,
             ChangeKind::EnumCaseAdded,
+            ChangeKind::UnionCaseAdded,
             ChangeKind::EventRemoved,
             ChangeKind::EventRenamed,
             ChangeKind::EventChanged,
@@ -159,10 +170,10 @@ impl CompatibilityPolicy {
 
     /// An additive-only policy.
     ///
-    /// Additions (new functions, types, events, and enum cases) are compatible,
-    /// while every removal or modification of an existing public surface is
-    /// breaking. This is the evolution contract for consumers that can tolerate
-    /// new surface but not changed or removed surface.
+    /// Additions (new functions, types, events, and enum or union cases) are
+    /// compatible, while every removal or modification of an existing public
+    /// surface is breaking. This is the evolution contract for consumers that
+    /// can tolerate new surface but not changed or removed surface.
     #[must_use]
     pub fn additive() -> Self {
         let mut rules: BTreeMap<ChangeKind, ChangeAction> = ChangeKind::ALL
@@ -236,6 +247,10 @@ impl CompatibilityPolicy {
                 ChangeKind::TypeChanged => breaking("type_change_is_breaking"),
                 ChangeKind::EnumCaseAdded => legacy
                     .get("enum_case_addition_is_breaking")
+                    .copied()
+                    .unwrap_or_else(|| breaking("type_change_is_breaking")),
+                ChangeKind::UnionCaseAdded => legacy
+                    .get("union_case_addition_is_breaking")
                     .copied()
                     .unwrap_or_else(|| breaking("type_change_is_breaking")),
                 ChangeKind::EventRemoved | ChangeKind::EventRenamed => {
@@ -458,6 +473,7 @@ mod tests {
     use observatory_spec::normalize;
     use observatory_testutil::spec::{
         spec_enum, spec_error_enum, spec_event, spec_event_with_doc, spec_function, spec_struct,
+        spec_union,
     };
     use stellar_xdr::{
         ScSpecEntry, ScSpecEventDataFormat, ScSpecEventParamLocationV0, ScSpecTypeDef,
@@ -573,6 +589,69 @@ mod tests {
     }
 
     #[test]
+    fn union_case_addition_is_breaking_by_default() {
+        let old = interface(vec![spec_union("Value", &[("None", None)])]);
+        let new = interface(vec![spec_union(
+            "Value",
+            &[("None", None), ("Some", Some(vec![ScSpecTypeDef::U32]))],
+        )]);
+        let assessment = assess(&old, &new, CompatibilityPolicy::default());
+        assert_eq!(assessment.status, CompatibilityStatus::Incompatible);
+        assert!(assessment.diff.changes.iter().any(|change| {
+            change.kind == ChangeKind::UnionCaseAdded && change.path == "type::Value"
+        }));
+        assert!(assessment
+            .reasons
+            .iter()
+            .any(|reason| reason.breaking && reason.path == "type::Value"));
+    }
+
+    #[test]
+    fn union_case_addition_rule_only_affects_union_case_additions() {
+        let old_union = interface(vec![spec_union(
+            "Value",
+            &[("None", None), ("Some", Some(vec![ScSpecTypeDef::U32]))],
+        )]);
+        let added_case = interface(vec![spec_union(
+            "Value",
+            &[
+                ("None", None),
+                ("Some", Some(vec![ScSpecTypeDef::U32])),
+                ("Extra", None),
+            ],
+        )]);
+        let policy = CompatibilityPolicy::strict()
+            .with_action(ChangeKind::UnionCaseAdded, ChangeAction::Note);
+        let assessment = assess(&old_union, &added_case, policy.clone());
+        assert_eq!(assessment.status, CompatibilityStatus::Compatible);
+        assert!(assessment.reasons.iter().all(|reason| !reason.breaking));
+
+        let changed_case = interface(vec![spec_union(
+            "Value",
+            &[("None", None), ("Some", Some(vec![ScSpecTypeDef::U64]))],
+        )]);
+        let assessment = assess(&old_union, &changed_case, policy.clone());
+        assert_eq!(assessment.status, CompatibilityStatus::Incompatible);
+
+        let old_struct = interface(vec![spec_struct("S", &[("a", ScSpecTypeDef::U32)])]);
+        let new_struct = interface(vec![spec_struct("S", &[("a", ScSpecTypeDef::U64)])]);
+        let assessment = assess(&old_struct, &new_struct, policy);
+        assert_eq!(assessment.status, CompatibilityStatus::Incompatible);
+    }
+
+    #[test]
+    fn additive_policy_accepts_union_case_additions() {
+        let old = interface(vec![spec_union("Value", &[("None", None)])]);
+        let new = interface(vec![spec_union(
+            "Value",
+            &[("None", None), ("Some", Some(vec![ScSpecTypeDef::U32]))],
+        )]);
+        let assessment = assess(&old, &new, CompatibilityPolicy::additive());
+        assert_eq!(assessment.status, CompatibilityStatus::Compatible);
+        assert!(assessment.reasons.iter().all(|reason| !reason.breaking));
+    }
+
+    #[test]
     fn legacy_enum_case_flag_overrides_type_change_flag() {
         let legacy = r#"{
             "function_removal_is_breaking": true,
@@ -585,6 +664,23 @@ mod tests {
         }"#;
         let policy: CompatibilityPolicy = serde_json::from_str(legacy).unwrap();
         assert!(!policy.is_breaking(ChangeKind::EnumCaseAdded));
+        assert!(policy.is_breaking(ChangeKind::TypeChanged));
+    }
+
+    #[test]
+    fn legacy_union_case_flag_overrides_type_change_flag() {
+        let legacy = r#"{
+            "function_removal_is_breaking": true,
+            "signature_change_is_breaking": true,
+            "type_removal_is_breaking": true,
+            "type_change_is_breaking": true,
+            "event_removal_is_breaking": true,
+            "event_change_is_breaking": true,
+            "union_case_addition_is_breaking": false
+        }"#;
+        let policy: CompatibilityPolicy = serde_json::from_str(legacy).unwrap();
+        assert!(!policy.is_breaking(ChangeKind::UnionCaseAdded));
+        assert!(policy.is_breaking(ChangeKind::EnumCaseAdded));
         assert!(policy.is_breaking(ChangeKind::TypeChanged));
     }
 
@@ -628,6 +724,7 @@ mod tests {
             (TypeRenamed, true),
             (TypeChanged, true),
             (EnumCaseAdded, false),
+            (UnionCaseAdded, false),
             (EventRemoved, true),
             (EventRenamed, true),
             (EventChanged, true),

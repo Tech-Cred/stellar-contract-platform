@@ -713,6 +713,7 @@ type CompatibilityPolicyRules struct {
 	TypeRenamed     ChangeAction `json:"type_renamed"`
 	TypeChanged     ChangeAction `json:"type_changed"`
 	EnumCaseAdded   ChangeAction `json:"enum_case_added"`
+	UnionCaseAdded  ChangeAction `json:"union_case_added"`
 	EventAdded      ChangeAction `json:"event_added"`
 	EventRemoved    ChangeAction `json:"event_removed"`
 	EventRenamed    ChangeAction `json:"event_renamed"`

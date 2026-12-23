@@ -75,6 +75,7 @@ rules:
   type_renamed: note
   type_changed: note
   enum_case_added: note
+  union_case_added: note
   event_added: note
   event_removed: note
   event_renamed: note
