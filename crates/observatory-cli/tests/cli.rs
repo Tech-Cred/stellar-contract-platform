@@ -3205,6 +3205,112 @@ fn diff_breaking_only_json_filters_changes_but_keeps_full_summary() {
 }
 
 #[test]
+fn diff_stat_reports_additive_breaking_and_empty_summaries() {
+    let old = write_temp(
+        &module_with_spec(&[spec_function("a", &[], None), spec_function("b", &[], None)]),
+        ".wasm",
+    );
+    let added = write_temp(
+        &module_with_spec(&[
+            spec_function("a", &[], None),
+            spec_function("b", &[], None),
+            spec_function("fresh", &[], None),
+        ]),
+        ".wasm",
+    );
+    let removed = write_temp(&module_with_spec(&[spec_function("a", &[], None)]), ".wasm");
+    let old_path = old.path().to_str().unwrap();
+    let added_path = added.path().to_str().unwrap();
+    let removed_path = removed.path().to_str().unwrap();
+
+    binary()
+        .args(["diff", old_path, added_path, "--stat"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("severity      count"))
+        .stdout(predicate::str::contains("breaking      0"))
+        .stdout(predicate::str::contains("non_breaking  1"))
+        .stdout(predicate::str::contains("informational 0"))
+        .stdout(predicate::str::contains("total         1"))
+        .stdout(predicate::str::contains("function_added"))
+        .stdout(predicate::str::contains("function `fresh` was added").not());
+
+    binary()
+        .args(["diff", old_path, removed_path, "--stat"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("breaking      1"))
+        .stdout(predicate::str::contains("non_breaking  0"))
+        .stdout(predicate::str::contains("total         1"))
+        .stdout(predicate::str::contains("function_removed"));
+
+    binary()
+        .args(["diff", old_path, old_path, "--stat"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("breaking      0"))
+        .stdout(predicate::str::contains("total         0"))
+        .stdout(predicate::str::contains("(none)"));
+}
+
+#[test]
+fn diff_stat_json_reports_grouped_counts_without_changes() {
+    let old = write_temp(&module_with_spec(&[spec_function("a", &[], None)]), ".wasm");
+    let added = write_temp(
+        &module_with_spec(&[
+            spec_function("a", &[], None),
+            spec_function("fresh", &[], None),
+        ]),
+        ".wasm",
+    );
+    let output = binary()
+        .args([
+            "diff",
+            old.path().to_str().unwrap(),
+            added.path().to_str().unwrap(),
+            "--stat",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let document: Value = serde_json::from_slice(&output).expect("valid JSON");
+    assert_eq!(document["kind"], "diff.stat");
+    assert_eq!(document["data"]["total"], 1);
+    assert_eq!(document["data"]["breaking"], 0);
+    assert_eq!(document["data"]["non_breaking"], 1);
+    assert_eq!(document["data"]["informational"], 0);
+    assert_eq!(document["data"]["by_kind"]["function_added"], 1);
+    assert!(document["data"].get("changes").is_none());
+}
+
+#[test]
+fn diff_stat_rejects_markdown_in_human_mode() {
+    let old = write_temp(&module_with_spec(&[spec_function("a", &[], None)]), ".wasm");
+    let new = write_temp(
+        &module_with_spec(&[
+            spec_function("a", &[], None),
+            spec_function("fresh", &[], None),
+        ]),
+        ".wasm",
+    );
+    binary()
+        .args([
+            "diff",
+            old.path().to_str().unwrap(),
+            new.path().to_str().unwrap(),
+            "--stat",
+            "--markdown",
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("--stat"))
+        .stderr(predicate::str::contains("--markdown"));
+}
+
+#[test]
 fn config_file_selects_compatibility_policy() {
     let old = write_temp(
         &module_with_spec(&[spec_function("a", &[], None), spec_function("b", &[], None)]),

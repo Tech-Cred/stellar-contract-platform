@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   display-only detail and severity), included in JSON `changes` and
   `acknowledged_changes` without changing the overall interface fingerprint.
   See `docs/interface-diff.md` (#212).
+- Diff: `diff --stat` prints deterministic counts grouped by severity and
+  change kind instead of the full change list, in text or as the `diff.stat`
+  JSON report (`InterfaceDiff::stat()`). Combining `--stat` with `--markdown`
+  in human mode is rejected. See `docs/cli.md` (#209).
 - Deployment: `deployment manifest` compares multiple named contracts in one
   deterministic report, with a versioned, strictly validated manifest, an
   overall summary, per-contract verdicts, and isolated per-entry errors. See
