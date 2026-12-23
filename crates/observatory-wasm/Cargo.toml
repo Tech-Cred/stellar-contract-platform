@@ -21,6 +21,7 @@ hex.workspace = true
 criterion.workspace = true
 observatory-testutil.workspace = true
 proptest = "1"
+serde_json.workspace = true
 wat.workspace = true
 tempfile.workspace = true
 

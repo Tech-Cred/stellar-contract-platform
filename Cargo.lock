@@ -1666,6 +1666,7 @@ dependencies = [
  "observatory-testutil",
  "proptest",
  "serde",
+ "serde_json",
  "sha2 0.11.3",
  "tempfile",
  "wasmparser 0.259.0",

@@ -8,14 +8,14 @@
 //! CI. Ordering of imports, exports, and custom sections follows module order,
 //! which is meaningful for WASM.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 
 use observatory_core::hash::sha256_hex;
 use observatory_core::limits::{
     MAX_CUSTOM_SECTIONS, MAX_DATA_SEGMENTS, MAX_ELEMENT_SEGMENTS, MAX_EXPORTS, MAX_IMPORTS,
-    MAX_MEMORIES, MAX_TABLES, MAX_WASM_BYTES,
+    MAX_MEMORIES, MAX_NAME_ENTRIES, MAX_TABLES, MAX_WASM_BYTES,
 };
 use observatory_core::{ObservatoryError, Result};
 use serde::{Deserialize, Serialize};
@@ -204,6 +204,17 @@ pub struct WasmReport {
     pub custom_sections: Vec<CustomSectionInfo>,
     /// Build provenance from the `producers` section, when present and valid.
     pub producers: Option<ProducersInfo>,
+    /// Module name from the WASM `name` custom section, when present and valid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_name: Option<String>,
+    /// Function names from the WASM `name` custom section, keyed by function
+    /// index, when present and valid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function_names: Option<BTreeMap<u32, String>>,
+    /// Type names from the WASM `name` custom section, keyed by type index,
+    /// when present and valid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_names: Option<BTreeMap<u32, String>>,
     /// Total byte size of the code section.
     pub code_section_bytes: usize,
     /// Whether a `contractspecv0` section is present.
@@ -342,6 +353,9 @@ pub fn inspect(bytes: &[u8]) -> Result<WasmReport> {
         exports: Vec::new(),
         custom_sections: Vec::new(),
         producers: None,
+        module_name: None,
+        function_names: None,
+        type_names: None,
         code_section_bytes: 0,
         has_contract_spec: false,
         contract_spec_bytes: None,
@@ -524,6 +538,19 @@ pub fn inspect(bytes: &[u8]) -> Result<WasmReport> {
                         let (producers, truncated) = collect_producers(reader);
                         report.producers = Some(producers);
                         report.truncated |= truncated;
+                    }
+                }
+                if name == "name"
+                    && report.module_name.is_none()
+                    && report.function_names.is_none()
+                    && report.type_names.is_none()
+                {
+                    if let KnownCustom::Name(reader) = section.as_known() {
+                        let names = collect_name_section(reader);
+                        report.module_name = names.module;
+                        report.function_names = names.functions;
+                        report.type_names = names.types;
+                        report.truncated |= names.truncated;
                     }
                 }
                 report
@@ -812,6 +839,76 @@ fn collect_producers(reader: wasmparser::ProducersSectionReader<'_>) -> (Produce
         }
     }
     (info, truncated)
+}
+
+struct NameSectionInfo {
+    module: Option<String>,
+    functions: Option<BTreeMap<u32, String>>,
+    types: Option<BTreeMap<u32, String>>,
+    truncated: bool,
+}
+
+/// Decode module, function, and type names from a `name` custom section.
+///
+/// Malformed subsections or entries stop name decoding for this section but
+/// never fail inspection. At most `MAX_NAME_ENTRIES` function and type names
+/// combined are retained.
+fn collect_name_section(reader: wasmparser::NameSectionReader<'_>) -> NameSectionInfo {
+    let mut info = NameSectionInfo {
+        module: None,
+        functions: None,
+        types: None,
+        truncated: false,
+    };
+    let mut retained = 0usize;
+    for subsection in reader {
+        let Ok(subsection) = subsection else {
+            break;
+        };
+        match subsection {
+            wasmparser::Name::Module { name, .. } if info.module.is_none() => {
+                info.module = Some(name.to_string());
+            }
+            wasmparser::Name::Function(map) => {
+                let target = info.functions.get_or_insert_with(BTreeMap::new);
+                if insert_names(target, map, &mut retained) {
+                    info.truncated = true;
+                    break;
+                }
+            }
+            wasmparser::Name::Type(map) => {
+                let target = info.types.get_or_insert_with(BTreeMap::new);
+                if insert_names(target, map, &mut retained) {
+                    info.truncated = true;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    info
+}
+
+/// Insert a name map into `target`, returning `true` when the entry bound is hit.
+fn insert_names(
+    target: &mut BTreeMap<u32, String>,
+    reader: wasmparser::NameMap<'_>,
+    retained: &mut usize,
+) -> bool {
+    for naming in reader {
+        let Ok(naming) = naming else {
+            break;
+        };
+        if target.contains_key(&naming.index) {
+            continue;
+        }
+        if *retained >= MAX_NAME_ENTRIES {
+            return true;
+        }
+        target.insert(naming.index, naming.name.to_string());
+        *retained += 1;
+    }
+    false
 }
 
 fn resolve_type_signature(
@@ -1410,5 +1507,122 @@ mod tests {
         let error = inspect(&module).unwrap_err();
         assert!(matches!(error, ObservatoryError::Wasm(_)));
         assert!(error.to_string().contains("index 5"), "{error}");
+    }
+
+    fn encode_name_map(entries: &[(u32, &str)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        encode_uleb(entries.len(), &mut out);
+        for &(index, name) in entries {
+            encode_uleb(index as usize, &mut out);
+            encode_uleb(name.len(), &mut out);
+            out.extend_from_slice(name.as_bytes());
+        }
+        out
+    }
+
+    fn encode_name_subsection(id: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![id];
+        encode_uleb(payload.len(), &mut out);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn reports_names_from_wat_name_section() {
+        let wasm = wat::parse_str(
+            r#"(module $demo
+                (type $unary (func (param i32)))
+                (func $first (type $unary))
+                (func $second)
+            )"#,
+        )
+        .unwrap();
+        let report = inspect(&wasm).unwrap();
+        assert_eq!(report.module_name.as_deref(), Some("demo"));
+        let functions = report.function_names.as_ref().expect("function names");
+        assert_eq!(functions.get(&0).map(String::as_str), Some("first"));
+        assert_eq!(functions.get(&1).map(String::as_str), Some("second"));
+        let types = report.type_names.as_ref().expect("type names");
+        assert_eq!(types.get(&0).map(String::as_str), Some("unary"));
+
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["module_name"], "demo");
+        assert_eq!(json["function_names"]["0"], "first");
+        assert_eq!(json["function_names"]["1"], "second");
+        assert_eq!(json["type_names"]["0"], "unary");
+    }
+
+    #[test]
+    fn omits_names_when_name_section_is_absent() {
+        for wasm in [minimal_module(), wat::parse_str("(module (func))").unwrap()] {
+            let report = inspect(&wasm).unwrap();
+            assert!(report.module_name.is_none());
+            assert!(report.function_names.is_none());
+            assert!(report.type_names.is_none());
+            let json = serde_json::to_value(&report).unwrap();
+            let object = json.as_object().unwrap();
+            assert!(!object.contains_key("module_name"));
+            assert!(!object.contains_key("function_names"));
+            assert!(!object.contains_key("type_names"));
+        }
+    }
+
+    #[test]
+    fn malformed_name_sections_do_not_fail_inspection() {
+        let mut payload = encode_name_subsection(1, &[1, 0, 5, b'a']);
+        let mut module_name = vec![4];
+        module_name.extend_from_slice(b"demo");
+        payload.extend(encode_name_subsection(0, &module_name));
+        let module = module_with_custom_section("name", &payload);
+        let report = inspect(&module).unwrap();
+        assert_eq!(report.module_name.as_deref(), Some("demo"));
+        let functions = report.function_names.as_ref().expect("function names");
+        assert!(functions.is_empty());
+
+        let module = module_with_custom_section("name", &[1, 8, 1, 0, 1, b'f']);
+        let report = inspect(&module).unwrap();
+        assert!(report.module_name.is_none());
+        assert!(report
+            .function_names
+            .as_ref()
+            .is_none_or(BTreeMap::is_empty));
+    }
+
+    #[test]
+    fn bounds_retained_name_entries_and_marks_truncated() {
+        let entries: Vec<(u32, String)> = (0..=MAX_NAME_ENTRIES)
+            .map(|index| (index as u32, format!("fn{index}")))
+            .collect();
+        let borrowed: Vec<(u32, &str)> = entries
+            .iter()
+            .map(|(index, name)| (*index, name.as_str()))
+            .collect();
+        let payload = encode_name_subsection(1, &encode_name_map(&borrowed));
+        let module = module_with_custom_section("name", &payload);
+        let report = inspect(&module).unwrap();
+        let functions = report.function_names.as_ref().expect("function names");
+        assert_eq!(functions.len(), MAX_NAME_ENTRIES);
+        assert!(functions.contains_key(&0));
+        assert!(!functions.contains_key(&(MAX_NAME_ENTRIES as u32)));
+        assert!(report.truncated);
+    }
+
+    #[test]
+    fn exactly_the_name_entry_limit_is_not_truncated() {
+        let entries: Vec<(u32, String)> = (0..MAX_NAME_ENTRIES)
+            .map(|index| (index as u32, format!("fn{index}")))
+            .collect();
+        let borrowed: Vec<(u32, &str)> = entries
+            .iter()
+            .map(|(index, name)| (*index, name.as_str()))
+            .collect();
+        let payload = encode_name_subsection(1, &encode_name_map(&borrowed));
+        let module = module_with_custom_section("name", &payload);
+        let report = inspect(&module).unwrap();
+        assert_eq!(
+            report.function_names.as_ref().map(BTreeMap::len),
+            Some(MAX_NAME_ENTRIES)
+        );
+        assert!(!report.truncated);
     }
 }

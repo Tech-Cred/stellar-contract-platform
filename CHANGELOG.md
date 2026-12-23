@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- WASM: `inspect` decodes the `name` custom section and reports optional
+  `module_name`, `function_names`, and `type_names` fields (omitted when
+  absent). Entries are bounded by `MAX_NAME_ENTRIES`, and malformed name
+  sections do not fail inspection. See `docs/contract-inspection.md` (#61).
 - Diff: every `Change` exposes a deterministic SHA-256 `fingerprint` over its
   kind, entity kind, canonical path, and old/new semantic values (excluding
   display-only detail and severity), included in JSON `changes` and
