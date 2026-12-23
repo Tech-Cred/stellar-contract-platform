@@ -1484,6 +1484,48 @@ mod tests {
     }
 
     #[test]
+    fn breaking_only_filters_changes_and_preserves_full_summary() {
+        let old = interface(vec![
+            spec_function("keep", &[], None),
+            spec_function("gone", &[], None),
+        ]);
+        let new = interface(vec![
+            spec_function("keep", &[], None),
+            spec_function("fresh", &[], None),
+        ]);
+        let result = diff(&old, &new);
+        let filtered = result.breaking_only();
+        assert_eq!(filtered.changes.len(), 1);
+        assert_eq!(filtered.changes[0].path, "function::gone");
+        assert_eq!(filtered.changes[0].severity, Severity::Breaking);
+        assert_eq!(filtered.summary, result.summary);
+        assert_eq!(filtered.summary.total, 2);
+        assert_eq!(filtered.summary.breaking, 1);
+        assert_eq!(filtered.summary.non_breaking, 1);
+    }
+
+    #[test]
+    fn breaking_only_markdown_omits_non_breaking_sections_and_keeps_counts() {
+        let old = interface(vec![
+            spec_function("keep", &[], None),
+            spec_function("gone", &[], None),
+        ]);
+        let new = interface(vec![
+            spec_function("keep", &[], None),
+            spec_function("fresh", &[], None),
+        ]);
+        let result = diff(&old, &new);
+        let markdown = render_markdown_breaking_only(&result);
+        assert!(markdown.contains("- Breaking: 1"));
+        assert!(markdown.contains("- Non-breaking: 1"));
+        assert!(markdown.contains("## Breaking"));
+        assert!(markdown.contains("function::gone"));
+        assert!(!markdown.contains("function::fresh"));
+        assert!(!markdown.contains("## Non-breaking"));
+        assert!(!markdown.contains("## Informational"));
+    }
+
+    #[test]
     fn detects_parameter_and_return_changes() {
         let old = interface(vec![spec_function(
             "f",

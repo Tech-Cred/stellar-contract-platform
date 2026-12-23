@@ -92,8 +92,10 @@ JSON output carries a `summary` object suitable for CI gates:
 }
 ```
 
-`total` equals `changes.len()`, and the severity counts always add up to
-`total`. `by_kind` is keyed in the stable `ChangeKind` declaration order
+For an unfiltered diff, `total` equals `changes.len()`, and the severity counts
+always add up to `total`. With `--breaking-only` in JSON mode, `changes` is
+filtered to breaking entries while `summary` still describes the full diff, so
+`summary.total` can exceed `changes.len()`. `by_kind` is keyed in the stable `ChangeKind` declaration order
 (functions, types, events; each in the enum's order) and lists only kinds that
 occurred; an absent key means zero. The object is emitted by serde and is
 byte-stable for identical inputs. The schema is
