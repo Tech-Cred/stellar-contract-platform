@@ -125,20 +125,45 @@ SSRF policy before any request. Without the `live` feature, omitting
 `--rpc-fixture` and the file fails with an actionable usage error (exit `2`).
 The default unit test suite stays offline.
 
-### `diff <OLD> <NEW> [--allowlist <FILE>] [--markdown] [--breaking-only]`
+### `diff <OLD> <NEW> [--allowlist <FILE>] [--markdown] [--breaking-only] [--fail-on <THRESHOLD>]`
 
 Diff two contract interfaces. `--allowlist` takes a versioned allowlist file
 (`.json`, `.yml`/`.yaml`, or `.toml`) of acknowledged changes matched by
 fingerprint or kind/path pattern; see
 [`interface-diff.md`](interface-diff.md#allowlist-for-acknowledged-changes).
 Malformed or expired allowlists fail before WASM is loaded. Changes are classified as breaking,
-non-breaking, or informational. Always exits `0`.
+non-breaking, or informational. By default `diff` always exits `0`.
 
 `--breaking-only` restricts human output and `--markdown` to breaking changes
 only; the summary header still reports the full diff counts. With `--json`
 (or `--format json`), the report is always JSON (taking precedence over
 `--markdown`) and retains the full `summary` counts while `changes` is filtered
 to breaking entries.
+
+`--fail-on <breaking|warning|never>` turns the diff into a CI gate. It exits `6`
+(the standard incompatible-change exit code) when the threshold is reached and
+`0` otherwise:
+
+| Threshold | Fails when the diff contains |
+| --------- | ---------------------------- |
+| `breaking` | any `breaking` change |
+| `warning` | any non-additive finding: an `informational` notice (documentation-only change) or a `breaking` change |
+| `never` | nothing (same as omitting the flag) |
+
+The diff severity model has no separate `warning` severity. Additive changes
+are reported as `non_breaking`; they never trip any threshold, so an
+additive-only diff exits `0` for `breaking`, `warning`, and `never` alike. The
+`warning` threshold therefore gates on the advisory `informational` tier and on
+`breaking` changes. The gate is evaluated on the full diff after `--allowlist`
+filtering, independent of `--breaking-only`, `--markdown`, and the output
+format (a failing JSON/Markdown report is still emitted). An invalid threshold
+value is a usage error (exit `2`).
+
+`--fail-on` uses raw diff severities only and does not apply compatibility
+policy; `compat` remains the separate policy-based judgement. For example, an
+enum or union case addition is breaking in the raw diff unless a policy relaxes
+it, so `diff --fail-on breaking` fails even when `compat --policy additive`
+would be compatible. Use `compat` when the policy should decide.
 
 ### `compat <OLD> <NEW> [--policy strict|lenient|additive] [--policy-file <FILE>]`
 
@@ -306,7 +331,7 @@ stellar-contract-platform completions powershell | Out-File -Encoding utf8 $PROF
 | `3` | input / filesystem error |
 | `4` | parse / decode error |
 | `5` | unsupported feature |
-| `6` | incompatible interface change |
+| `6` | incompatible interface change (or a `diff --fail-on` threshold was reached) |
 | `7` | verification mismatch |
 | `8` | verification inconclusive |
 

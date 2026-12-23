@@ -2634,6 +2634,116 @@ fn diff_breaking_only_json_filters_changes_but_keeps_full_summary() {
 }
 
 #[test]
+fn diff_fail_on_gates_additive_warning_and_breaking_diffs() {
+    let additive_old = write_temp(&module_with_spec(&[spec_function("a", &[], None)]), ".wasm");
+    let additive_new = write_temp(
+        &module_with_spec(&[spec_function("a", &[], None), spec_function("b", &[], None)]),
+        ".wasm",
+    );
+    let warning_old = write_temp(
+        &module_with_spec(&[spec_function_with_doc("a", "old docs", &[], None)]),
+        ".wasm",
+    );
+    let warning_new = write_temp(
+        &module_with_spec(&[spec_function_with_doc("a", "new docs", &[], None)]),
+        ".wasm",
+    );
+    let breaking_old = write_temp(
+        &module_with_spec(&[spec_function("a", &[], None), spec_function("b", &[], None)]),
+        ".wasm",
+    );
+    let breaking_new = write_temp(&module_with_spec(&[spec_function("a", &[], None)]), ".wasm");
+
+    let cases = [
+        (
+            &additive_old,
+            &additive_new,
+            [
+                (None, 0),
+                (Some("breaking"), 0),
+                (Some("warning"), 0),
+                (Some("never"), 0),
+            ],
+        ),
+        (
+            &warning_old,
+            &warning_new,
+            [
+                (None, 0),
+                (Some("breaking"), 0),
+                (Some("warning"), 6),
+                (Some("never"), 0),
+            ],
+        ),
+        (
+            &breaking_old,
+            &breaking_new,
+            [
+                (None, 0),
+                (Some("breaking"), 6),
+                (Some("warning"), 6),
+                (Some("never"), 0),
+            ],
+        ),
+    ];
+    for (old, new, thresholds) in cases {
+        for (threshold, expected) in thresholds {
+            let mut command = binary();
+            command.args([
+                "diff",
+                old.path().to_str().unwrap(),
+                new.path().to_str().unwrap(),
+            ]);
+            if let Some(threshold) = threshold {
+                command.args(["--fail-on", threshold]);
+            }
+            command
+                .assert()
+                .code(expected)
+                .stdout(predicate::str::contains("changes:"));
+        }
+    }
+
+    let output = binary()
+        .args([
+            "diff",
+            warning_old.path().to_str().unwrap(),
+            warning_new.path().to_str().unwrap(),
+            "--fail-on",
+            "warning",
+            "--json",
+        ])
+        .output()
+        .expect("run diff fail-on warning");
+    assert_eq!(output.status.code(), Some(6));
+    let document: Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
+    assert_eq!(document["data"]["summary"]["informational"], 1);
+}
+
+#[test]
+fn diff_rejects_unknown_fail_on_threshold_as_usage_error() {
+    let old = write_temp(&module_with_spec(&[spec_function("a", &[], None)]), ".wasm");
+    let new = write_temp(
+        &module_with_spec(&[spec_function("a", &[], None), spec_function("b", &[], None)]),
+        ".wasm",
+    );
+    binary()
+        .args([
+            "diff",
+            old.path().to_str().unwrap(),
+            new.path().to_str().unwrap(),
+            "--fail-on",
+            "severe",
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("invalid value"))
+        .stderr(predicate::str::contains("breaking"))
+        .stderr(predicate::str::contains("warning"))
+        .stderr(predicate::str::contains("never"));
+}
+
+#[test]
 fn config_file_selects_compatibility_policy() {
     let old = write_temp(
         &module_with_spec(&[spec_function("a", &[], None), spec_function("b", &[], None)]),
