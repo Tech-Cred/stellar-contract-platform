@@ -8,6 +8,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use observatory_core::limits::MAX_WASM_BYTES;
 use observatory_core::{ObservatoryError, Result};
@@ -673,8 +674,31 @@ fn aggregate_verdict(verdicts: Vec<ComparisonVerdict>) -> ComparisonVerdict {
 #[derive(Debug)]
 pub struct LedgerEntryCache {
     capacity: usize,
-    entries: RefCell<VecDeque<(String, Option<LedgerEntryResult>)>>,
+    entries: RefCell<VecDeque<CachedLedgerEntry>>,
+    disk: Option<DiskCacheConfig>,
 }
+
+#[derive(Debug, Clone)]
+struct DiskCacheConfig {
+    path: PathBuf,
+    ttl: Duration,
+    max_bytes: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedLedgerEntry {
+    key: String,
+    entry: Option<LedgerEntryResult>,
+    stored_at_secs: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct DiskCacheFile {
+    version: u32,
+    entries: Vec<CachedLedgerEntry>,
+}
+
+const LEDGER_CACHE_DISK_VERSION: u32 = 1;
 
 impl LedgerEntryCache {
     /// Creates a cache with the given capacity. `0` disables caching.
@@ -683,7 +707,34 @@ impl LedgerEntryCache {
         LedgerEntryCache {
             capacity,
             entries: RefCell::new(VecDeque::new()),
+            disk: None,
         }
+    }
+
+    /// Creates a cache backed by a versioned JSON file.
+    ///
+    /// Corrupt, incompatible, or oversized files are ignored. Writes use a
+    /// sibling temporary file followed by an atomic rename. The cache remains
+    /// bounded by both `capacity` and `max_bytes`.
+    #[must_use]
+    pub fn with_disk(
+        capacity: usize,
+        path: impl Into<PathBuf>,
+        ttl: Duration,
+        max_bytes: usize,
+    ) -> Self {
+        let disk = DiskCacheConfig {
+            path: path.into(),
+            ttl,
+            max_bytes,
+        };
+        let cache = LedgerEntryCache {
+            capacity,
+            entries: RefCell::new(VecDeque::new()),
+            disk: Some(disk),
+        };
+        cache.load_disk();
+        cache
     }
 
     /// Creates a cache with [`DEFAULT_LEDGER_CACHE_CAPACITY`].
@@ -713,14 +764,21 @@ impl LedgerEntryCache {
     /// Removes every cached entry.
     pub fn clear(&self) {
         self.entries.borrow_mut().clear();
+        self.save_disk();
     }
 
     fn get(&self, key: &str) -> Option<Option<LedgerEntryResult>> {
+        let now = now_secs();
         self.entries
             .borrow()
             .iter()
-            .find(|(cached, _)| cached == key)
-            .map(|(_, entry)| entry.clone())
+            .find(|cached| {
+                cached.key == key
+                    && self.disk.as_ref().is_none_or(|disk| {
+                        now.saturating_sub(cached.stored_at_secs) <= disk.ttl.as_secs()
+                    })
+            })
+            .map(|cached| cached.entry.clone())
     }
 
     fn insert(&self, key: String, entry: Option<LedgerEntryResult>) {
@@ -731,7 +789,57 @@ impl LedgerEntryCache {
         if entries.len() >= self.capacity {
             entries.pop_front();
         }
-        entries.push_back((key, entry));
+        entries.push_back(CachedLedgerEntry {
+            key,
+            entry,
+            stored_at_secs: now_secs(),
+        });
+        drop(entries);
+        self.save_disk();
+    }
+
+    fn load_disk(&self) {
+        let Some(disk) = &self.disk else { return };
+        let Ok(bytes) = std::fs::read(&disk.path) else {
+            return;
+        };
+        if bytes.len() > disk.max_bytes {
+            return;
+        }
+        let Ok(file) = serde_json::from_slice::<DiskCacheFile>(&bytes) else {
+            return;
+        };
+        if file.version != LEDGER_CACHE_DISK_VERSION {
+            return;
+        }
+        let now = now_secs();
+        let mut entries = self.entries.borrow_mut();
+        for cached in file.entries {
+            if entries.len() >= self.capacity {
+                break;
+            }
+            if now.saturating_sub(cached.stored_at_secs) <= disk.ttl.as_secs() {
+                entries.push_back(cached);
+            }
+        }
+    }
+
+    fn save_disk(&self) {
+        let Some(disk) = &self.disk else { return };
+        let file = DiskCacheFile {
+            version: LEDGER_CACHE_DISK_VERSION,
+            entries: self.entries.borrow().iter().cloned().collect(),
+        };
+        let Ok(bytes) = serde_json::to_vec(&file) else {
+            return;
+        };
+        if bytes.len() > disk.max_bytes {
+            return;
+        }
+        let temp = disk.path.with_extension("tmp");
+        if std::fs::write(&temp, bytes).is_ok() {
+            let _ = std::fs::rename(temp, &disk.path);
+        }
     }
 
     /// Returns a cached entry, fetching it through `client` on a miss.
@@ -750,6 +858,13 @@ impl LedgerEntryCache {
         self.insert(ledger_key.to_string(), entry.clone());
         Ok(entry)
     }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 /// Decode a contract id strkey into its 32-byte hash.
@@ -1289,6 +1404,28 @@ mod tests {
         let _ = inspect_with_cache(&client, &contract_id(), &disabled).unwrap();
         assert!(disabled.is_empty());
         assert_eq!(transport.calls().len(), 4);
+    }
+
+    #[test]
+    fn disk_cache_survives_reopen_and_ignores_corrupt_files() {
+        let path = std::env::temp_dir().join(format!(
+            "observatory-ledger-cache-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let entry = instance_entry(3);
+        let transport = instance_transport(&entry);
+        let client = RpcClient::new(Endpoint::parse("https://example.org").unwrap(), &transport);
+        let cache = LedgerEntryCache::with_disk(4, &path, Duration::from_secs(60), 16 * 1024);
+        let _ = inspect_with_cache(&client, &contract_id(), &cache).unwrap();
+        assert!(path.exists());
+
+        let reopened = LedgerEntryCache::with_disk(4, &path, Duration::from_secs(60), 16 * 1024);
+        assert_eq!(reopened.len(), 1);
+        std::fs::write(&path, b"not-json").unwrap();
+        let empty = LedgerEntryCache::with_disk(4, &path, Duration::from_secs(60), 16 * 1024);
+        assert!(empty.is_empty());
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

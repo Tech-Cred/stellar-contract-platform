@@ -182,6 +182,95 @@ pub fn retry_call<T>(
     }
 }
 
+/// Per-endpoint circuit breaker for retryable RPC failures.
+///
+/// The breaker is opt-in: [`CircuitBreaker::disabled`] leaves calls untouched.
+/// After `failure_threshold` consecutive retryable failures it opens for the
+/// configured cooldown. A call after the cooldown is half-open; success closes
+/// it and failure reopens it. The caller supplies time so tests can use a fake
+/// clock without sleeping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CircuitState {
+    /// Calls flow normally.
+    Closed,
+    /// Calls fail fast until the cooldown expires.
+    Open,
+    /// One probe call is allowed.
+    HalfOpen,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CircuitBreaker {
+    failure_threshold: u32,
+    cooldown_secs: u64,
+    consecutive_failures: u32,
+    opened_at: Option<u64>,
+}
+
+impl CircuitBreaker {
+    /// Disable circuit breaking while retaining a uniform call API.
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self {
+            failure_threshold: 0,
+            cooldown_secs: 0,
+            consecutive_failures: 0,
+            opened_at: None,
+        }
+    }
+
+    /// Build a breaker. A zero threshold disables it.
+    #[must_use]
+    pub const fn new(failure_threshold: u32, cooldown_secs: u64) -> Self {
+        Self {
+            failure_threshold,
+            cooldown_secs,
+            consecutive_failures: 0,
+            opened_at: None,
+        }
+    }
+
+    /// Current state at `now_secs`.
+    #[must_use]
+    pub fn state(&self, now_secs: u64) -> CircuitState {
+        if self.failure_threshold == 0 {
+            return CircuitState::Closed;
+        }
+        match self.opened_at {
+            None => CircuitState::Closed,
+            Some(opened) if now_secs.saturating_sub(opened) >= self.cooldown_secs => {
+                CircuitState::HalfOpen
+            }
+            Some(_) => CircuitState::Open,
+        }
+    }
+
+    /// Execute a call, failing fast while the circuit is open.
+    pub fn call<T>(&mut self, now_secs: u64, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+        if self.state(now_secs) == CircuitState::Open {
+            return Err(ObservatoryError::rpc("RPC circuit breaker is open"));
+        }
+        let half_open = self.state(now_secs) == CircuitState::HalfOpen;
+        match operation() {
+            Ok(value) => {
+                self.consecutive_failures = 0;
+                self.opened_at = None;
+                Ok(value)
+            }
+            Err(error) if is_retryable(&error) => {
+                if half_open || self.failure_threshold > 0 {
+                    self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                    if half_open || self.consecutive_failures >= self.failure_threshold {
+                        self.opened_at = Some(now_secs);
+                    }
+                }
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
 /// Default timeout for establishing a TCP/TLS connection.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -550,6 +639,21 @@ impl<T: Transport> RpcClient<T> {
         clock: &dyn Clock,
     ) -> Result<Value> {
         retry_call(policy, clock, |_| self.call(method, params.clone()))
+    }
+
+    /// Call with retries and an opt-in per-endpoint circuit breaker.
+    pub fn call_with_retry_and_circuit(
+        &self,
+        method: &str,
+        params: Value,
+        policy: &RetryPolicy,
+        clock: &dyn Clock,
+        breaker: &mut CircuitBreaker,
+        now_secs: u64,
+    ) -> Result<Value> {
+        breaker.call(now_secs, || {
+            retry_call(policy, clock, |_| self.call(method, params.clone()))
+        })
     }
 
     /// Fetch the latest ledger.
@@ -1462,5 +1566,18 @@ mod tests {
         assert!(is_retryable(&internal));
         assert!(!is_retryable(&parse));
         assert!(!is_retryable(&ObservatoryError::invalid("bad request")));
+    }
+
+    #[test]
+    fn circuit_breaker_opens_and_half_opens_with_fake_time() {
+        let mut breaker = CircuitBreaker::new(2, 10);
+        assert_eq!(breaker.state(0), CircuitState::Closed);
+        assert!(breaker.call(0, || Err(transport_failure())).is_err());
+        assert!(breaker.call(0, || Err(transport_failure())).is_err());
+        assert_eq!(breaker.state(1), CircuitState::Open);
+        assert!(breaker.call(1, || Ok::<_, ObservatoryError>(())).is_err());
+        assert_eq!(breaker.state(10), CircuitState::HalfOpen);
+        breaker.call(10, || Ok::<_, ObservatoryError>(())).unwrap();
+        assert_eq!(breaker.state(10), CircuitState::Closed);
     }
 }
