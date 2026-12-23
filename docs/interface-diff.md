@@ -23,6 +23,7 @@ Events: `event_added`, `event_removed`, `event_changed`, `event_renamed`.
 | Type removed | breaking |
 | Type renamed (identical shape) | breaking |
 | Type definition changed | breaking |
+| Struct field added | breaking |
 | Enum case added | breaking |
 | Enum case discriminant value changed | breaking |
 | Union case added | breaking |

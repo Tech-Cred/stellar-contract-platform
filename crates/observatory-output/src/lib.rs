@@ -355,6 +355,7 @@ mod tests {
                             "type_removed": "breaking",
                             "type_renamed": "breaking",
                             "type_changed": "breaking",
+                            "struct_field_added": "breaking",
                             "enum_case_added": "breaking",
                             "enum_case_value_changed": "breaking",
                             "union_case_added": "breaking",

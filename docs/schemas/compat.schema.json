@@ -107,6 +107,7 @@
                     "type_removed",
                     "type_renamed",
                     "type_changed",
+                    "struct_field_added",
                     "enum_case_added",
                     "union_case_added",
                     "enum_case_value_changed",
@@ -201,6 +202,12 @@
                       ]
                     },
                     "union_case_added": {
+                      "enum": [
+                        "breaking",
+                        "note"
+                      ]
+                    },
+                    "struct_field_added": {
                       "enum": [
                         "breaking",
                         "note"

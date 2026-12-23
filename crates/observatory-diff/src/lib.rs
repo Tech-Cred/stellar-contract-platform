@@ -18,6 +18,7 @@
 //! | Type removed | breaking |
 //! | Type renamed (identical shape) | breaking |
 //! | Type definition changed | breaking |
+//! | Struct field added | breaking |
 //! | Enum case added | breaking |
 //! | Union case added | breaking |
 //! | Type documentation only | informational |
@@ -66,6 +67,8 @@ pub enum ChangeKind {
     TypeRenamed,
     /// A type changed.
     TypeChanged,
+    /// A field was appended to an existing struct.
+    StructFieldAdded,
     /// One or more cases were added to an existing enum or error enum.
     #[serde(alias = "type_enum_case_added")]
     EnumCaseAdded,
@@ -88,7 +91,7 @@ pub enum ChangeKind {
 
 impl ChangeKind {
     /// Every change kind, in stable declaration order.
-    pub const ALL: [ChangeKind; 15] = [
+    pub const ALL: [ChangeKind; 16] = [
         ChangeKind::FunctionAdded,
         ChangeKind::FunctionRemoved,
         ChangeKind::FunctionChanged,
@@ -97,6 +100,7 @@ impl ChangeKind {
         ChangeKind::TypeRemoved,
         ChangeKind::TypeRenamed,
         ChangeKind::TypeChanged,
+        ChangeKind::StructFieldAdded,
         ChangeKind::EnumCaseAdded,
         ChangeKind::EnumCaseValueChanged,
         ChangeKind::UnionCaseAdded,
@@ -118,6 +122,7 @@ impl ChangeKind {
             ChangeKind::TypeRemoved => "type_removed",
             ChangeKind::TypeRenamed => "type_renamed",
             ChangeKind::TypeChanged => "type_changed",
+            ChangeKind::StructFieldAdded => "struct_field_added",
             ChangeKind::EnumCaseAdded => "enum_case_added",
             ChangeKind::EnumCaseValueChanged => "enum_case_value_changed",
             ChangeKind::UnionCaseAdded => "union_case_added",
@@ -137,14 +142,15 @@ impl ChangeKind {
             ChangeKind::TypeRemoved => 4,
             ChangeKind::TypeRenamed => 5,
             ChangeKind::TypeChanged => 6,
-            ChangeKind::TypeAdded => 7,
-            ChangeKind::EnumCaseAdded => 8,
-            ChangeKind::EnumCaseValueChanged => 9,
-            ChangeKind::UnionCaseAdded => 10,
-            ChangeKind::EventRemoved => 11,
-            ChangeKind::EventRenamed => 12,
-            ChangeKind::EventChanged => 13,
-            ChangeKind::EventAdded => 14,
+            ChangeKind::StructFieldAdded => 7,
+            ChangeKind::TypeAdded => 8,
+            ChangeKind::EnumCaseAdded => 9,
+            ChangeKind::EnumCaseValueChanged => 10,
+            ChangeKind::UnionCaseAdded => 11,
+            ChangeKind::EventRemoved => 12,
+            ChangeKind::EventRenamed => 13,
+            ChangeKind::EventChanged => 14,
+            ChangeKind::EventAdded => 15,
         }
     }
 }
@@ -811,7 +817,20 @@ fn diff_types(old: &ContractInterface, new: &ContractInterface, out: &mut Vec<Ch
                             ),
                         )
                     } else {
-                        (ChangeKind::TypeChanged, format!("type `{name}` changed"))
+                        match struct_field_additions(old_entry, new_entry) {
+                            Some(added) => (
+                                ChangeKind::StructFieldAdded,
+                                format!(
+                                    "struct `{name}` added field(s): {}",
+                                    added
+                                        .iter()
+                                        .map(|(field, _)| field.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                ),
+                            ),
+                            None => (ChangeKind::TypeChanged, format!("type `{name}` changed")),
+                        }
                     };
                 out.push(Change {
                     fingerprint: String::new(),
@@ -1087,6 +1106,7 @@ struct TypeEntry {
     class: TypeClass,
     enum_cases: Vec<(String, u32)>,
     union_cases: Vec<(String, Vec<SpecType>)>,
+    struct_fields: Vec<(String, String)>,
 }
 
 fn type_map(interface: &ContractInterface) -> std::collections::BTreeMap<String, TypeEntry> {
@@ -1101,6 +1121,11 @@ fn type_map(interface: &ContractInterface) -> std::collections::BTreeMap<String,
                 class: TypeClass::Struct,
                 enum_cases: Vec::new(),
                 union_cases: Vec::new(),
+                struct_fields: item
+                    .fields
+                    .iter()
+                    .map(|field| (field.name.clone(), field.ty.to_string()))
+                    .collect(),
             },
         );
     }
@@ -1118,6 +1143,7 @@ fn type_map(interface: &ContractInterface) -> std::collections::BTreeMap<String,
                     .iter()
                     .map(|case| (case.name.clone(), case.types.clone()))
                     .collect(),
+                struct_fields: Vec::new(),
             },
         );
     }
@@ -1131,6 +1157,7 @@ fn type_map(interface: &ContractInterface) -> std::collections::BTreeMap<String,
                 class: TypeClass::Enum,
                 enum_cases: enum_case_pairs(&item.cases),
                 union_cases: Vec::new(),
+                struct_fields: Vec::new(),
             },
         );
     }
@@ -1144,6 +1171,7 @@ fn type_map(interface: &ContractInterface) -> std::collections::BTreeMap<String,
                 class: TypeClass::ErrorEnum,
                 enum_cases: enum_case_pairs(&item.cases),
                 union_cases: Vec::new(),
+                struct_fields: Vec::new(),
             },
         );
     }
@@ -1202,6 +1230,17 @@ fn enum_case_additions(old: &TypeEntry, new: &TypeEntry) -> Option<Vec<(String, 
     } else {
         Some(added)
     }
+}
+
+fn struct_field_additions(old: &TypeEntry, new: &TypeEntry) -> Option<Vec<(String, String)>> {
+    if old.class != TypeClass::Struct
+        || new.class != TypeClass::Struct
+        || new.struct_fields.len() <= old.struct_fields.len()
+        || !new.struct_fields.starts_with(&old.struct_fields)
+    {
+        return None;
+    }
+    Some(new.struct_fields[old.struct_fields.len()..].to_vec())
 }
 
 fn render_added_cases(cases: &[(String, u32)]) -> String {

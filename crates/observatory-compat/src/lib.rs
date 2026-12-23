@@ -23,6 +23,7 @@
 //! | Renaming an event (identical shape) | incompatible |
 //! | Changing an event | incompatible |
 //! | Adding a function, type, or event | compatible |
+//! | Adding a field to an existing struct | incompatible by default |
 //! | Documentation-only changes | compatible (informational) |
 //!
 //! Any of the removal/modification rules can be relaxed through
@@ -35,6 +36,9 @@
 //! tolerate new cases can relax it without relaxing other type changes.
 //! Changing a case discriminant value is tracked as `enum_case_value_changed`
 //! and remains breaking under every preset unless explicitly overridden.
+//! Struct field additions have their own `struct_field_added` rule. They are
+//! breaking by default because serialized struct field order is semantic; a
+//! consumer using the previous schema cannot safely decode the new layout.
 //!
 //! Adding a union case is also breaking by default: decoders that exhaustively
 //! handle a closed set of union cases may reject values carrying the new case.
@@ -161,6 +165,7 @@ impl CompatibilityPolicy {
             ChangeKind::TypeRemoved,
             ChangeKind::TypeRenamed,
             ChangeKind::TypeChanged,
+            ChangeKind::StructFieldAdded,
             ChangeKind::EnumCaseAdded,
             ChangeKind::EnumCaseValueChanged,
             ChangeKind::UnionCaseAdded,
@@ -252,7 +257,9 @@ impl CompatibilityPolicy {
                 ChangeKind::TypeRemoved | ChangeKind::TypeRenamed => {
                     breaking("type_removal_is_breaking")
                 }
-                ChangeKind::TypeChanged => breaking("type_change_is_breaking"),
+                ChangeKind::TypeChanged | ChangeKind::StructFieldAdded => {
+                    breaking("type_change_is_breaking")
+                }
                 ChangeKind::EnumCaseAdded => legacy
                     .get("enum_case_addition_is_breaking")
                     .copied()

@@ -34,6 +34,7 @@
         "function_changed": "breaking",
         "function_removed": "breaking",
         "function_renamed": "breaking",
+        "struct_field_added": "breaking",
         "type_added": "note",
         "type_changed": "breaking",
         "type_removed": "breaking",

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Compatibility: struct field additions are classified as `struct_field_added`, breaking by default under `strict` and relaxable through the `struct_field_added` rule or legacy `type_change_is_breaking` flag (#79). See `docs/compatibility.md`.
 - WASM: `inspect` decodes the `name` custom section and reports optional
   `module_name`, `function_names`, and `type_names` fields (omitted when
   absent). Entries are bounded by `MAX_NAME_ENTRIES`, and malformed name
