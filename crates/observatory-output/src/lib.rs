@@ -196,7 +196,7 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(a.version, "9.9.9");
         let json = a.to_json().unwrap();
-        assert!(json.contains("\"schema_version\":\"1.0\""));
+        assert!(json.contains(&format!("\"schema_version\":\"{SCHEMA_VERSION}\"")));
         assert!(json.contains("\"kind\":\"inspect\""));
         assert!(json.contains("\"tool\":\"stellar-contract-platform\""));
         assert!(json.contains("\"version\":\"9.9.9\""));
@@ -346,6 +346,7 @@ mod tests {
                             "type_renamed": "breaking",
                             "type_changed": "breaking",
                             "enum_case_added": "breaking",
+                            "enum_case_value_changed": "breaking",
                             "event_added": "note",
                             "event_removed": "breaking",
                             "event_renamed": "breaking",

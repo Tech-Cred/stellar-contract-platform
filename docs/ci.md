@@ -116,7 +116,7 @@ floor. The floor ratchets upward as coverage improves. See
 Every command supports `--json`. Reports are wrapped in a versioned envelope:
 
 ```json
-{ "schema_version": "1.0", "kind": "compat", "tool": "...", "version": "...", "data": {} }
+{ "schema_version": "1.1", "kind": "compat", "tool": "...", "version": "...", "data": {} }
 ```
 
 Automation should pin `schema_version` and treat unknown `kind` values as errors.

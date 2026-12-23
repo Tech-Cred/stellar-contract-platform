@@ -197,7 +197,7 @@ observatory_api_requests_total 42
 `?format=json` returns the same counters in the standard report envelope:
 
 ```json
-{ "schema_version": "1.0", "kind": "metrics", "tool": "stellar-contract-platform", "version": "0.1.0", "data": { "requests_total": 42, "analyses_total": 7, "errors_total": 3, "rate_limited_total": 0, "auth_failures_total": 1, "requests_by_route_status": { "/api/v1/health 200": 40, "/api/v1/metrics 200": 2 } } }
+{ "schema_version": "1.1", "kind": "metrics", "tool": "stellar-contract-platform", "version": "0.1.0", "data": { "requests_total": 42, "analyses_total": 7, "errors_total": 3, "rate_limited_total": 0, "auth_failures_total": 1, "requests_by_route_status": { "/api/v1/health 200": 40, "/api/v1/metrics 200": 2 } } }
 ```
 
 Counters are process-local and monotonic. They cover every handled request,
@@ -320,7 +320,7 @@ enabled. The response uses kind `verify`:
 
 ```json
 {
-  "schema_version": "1.0",
+  "schema_version": "1.1",
   "kind": "verify",
   "tool": "stellar-contract-platform",
   "version": "0.1.0",
@@ -483,19 +483,19 @@ versioning and deprecation policy.
 Success:
 
 ```json
-{ "schema_version": "1.0", "kind": "inspect", "tool": "stellar-contract-platform", "version": "0.1.0", "data": { } }
+{ "schema_version": "1.1", "kind": "inspect", "tool": "stellar-contract-platform", "version": "0.1.0", "data": { } }
 ```
 
 Error:
 
 ```json
-{ "schema_version": "1.0", "kind": "error", "tool": "stellar-contract-platform", "version": "0.1.0", "code": "bad_request", "message": "..." }
+{ "schema_version": "1.1", "kind": "error", "tool": "stellar-contract-platform", "version": "0.1.0", "code": "bad_request", "message": "..." }
 ```
 
 RPC failures additionally include the typed kind and preserved raw code:
 
 ```json
-{ "schema_version": "1.0", "kind": "error", "tool": "stellar-contract-platform", "version": "0.1.0", "code": "rpc", "message": "...", "rpc_kind": "method_not_found", "rpc_code": -32601 }
+{ "schema_version": "1.1", "kind": "error", "tool": "stellar-contract-platform", "version": "0.1.0", "code": "rpc", "message": "...", "rpc_kind": "method_not_found", "rpc_code": -32601 }
 ```
 
 See [`rpc-errors.md`](rpc-errors.md) for the full taxonomy.
@@ -529,7 +529,7 @@ catalog. Each entry has `code`, `status`, `description`, and `retryable`:
 
 ```json
 {
-  "schema_version": "1.0",
+  "schema_version": "1.1",
   "kind": "errors",
   "data": {
     "errors": [

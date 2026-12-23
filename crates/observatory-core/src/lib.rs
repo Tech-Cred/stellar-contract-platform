@@ -18,4 +18,4 @@ pub use output::OutputFormat;
 pub const TOOL_NAME: &str = "stellar-contract-platform";
 
 /// The machine-readable output schema version emitted with every JSON report.
-pub const SCHEMA_VERSION: &str = "1.0";
+pub const SCHEMA_VERSION: &str = "1.1";

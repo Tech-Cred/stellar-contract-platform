@@ -4,6 +4,7 @@
 use std::io::Write;
 
 use assert_cmd::Command;
+use observatory_interface::ContractInterface;
 use observatory_testutil::spec::{
     spec_enum_with_doc, spec_function, spec_function_with_doc, spec_struct, spec_struct_with_doc,
     spec_union_with_doc, ty_udt,
@@ -47,6 +48,63 @@ fn inspect_reports_contract_spec() {
         .success()
         .stdout(predicate::str::contains("\"has_contract_spec\": true"))
         .stdout(predicate::str::contains("\"schema_version\""));
+}
+
+#[test]
+fn interface_defaults_to_deterministic_canonical_json() {
+    let wasm = module_with_spec(&contract_entries());
+    let file = write_temp(&wasm, ".wasm");
+    let path = file.path().to_str().unwrap();
+
+    let first = binary()
+        .args(["interface", path])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let second = binary()
+        .args(["interface", path])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    assert_eq!(first, second);
+    let interface = ContractInterface::from_json(&first).expect("canonical interface JSON");
+    assert_eq!(interface.entity_count(), 2);
+    let document: Value = serde_json::from_slice(&first).expect("interface JSON document");
+    assert_eq!(document["schema_version"], interface.schema_version);
+    assert!(document.get("data").is_none());
+}
+
+#[test]
+fn interface_human_mode_prints_entity_counts_and_fingerprint() {
+    let wasm = module_with_spec(&contract_entries());
+    let expected = ContractInterface::from_wasm(&wasm).expect("canonical interface");
+    let file = write_temp(&wasm, ".wasm");
+    let output = binary()
+        .args([
+            "interface",
+            file.path().to_str().unwrap(),
+            "--format",
+            "human",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let text = String::from_utf8(output).expect("human output");
+
+    assert!(text.contains("functions: 1"), "{text}");
+    assert!(text.contains("structs: 1"), "{text}");
+    assert!(text.contains("total_entities: 2"), "{text}");
+    assert!(
+        text.contains(&format!("fingerprint: {}", expected.fingerprint().unwrap())),
+        "{text}"
+    );
 }
 
 #[test]
@@ -120,7 +178,7 @@ fn json_reports_include_producer_metadata_without_changing_data() {
         .expect("run doctor");
     assert!(output.status.success());
     let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(document["schema_version"], "1.0");
+    assert_eq!(document["schema_version"], "1.1");
     assert_eq!(document["kind"], "doctor");
     assert_eq!(document["tool"], "stellar-contract-platform");
     assert_eq!(document["version"], env!("CARGO_PKG_VERSION"));
@@ -132,7 +190,7 @@ fn json_reports_include_producer_metadata_without_changing_data() {
         .expect("run missing inspect");
     assert_eq!(error.status.code(), Some(3));
     let document: serde_json::Value = serde_json::from_slice(&error.stdout).unwrap();
-    assert_eq!(document["schema_version"], "1.0");
+    assert_eq!(document["schema_version"], "1.1");
     assert_eq!(document["kind"], "error");
     assert_eq!(document["tool"], "stellar-contract-platform");
     assert_eq!(document["version"], env!("CARGO_PKG_VERSION"));

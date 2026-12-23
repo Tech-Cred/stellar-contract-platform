@@ -704,19 +704,20 @@ const (
 
 // CompatibilityPolicyRules maps each change kind to its action.
 type CompatibilityPolicyRules struct {
-	FunctionAdded   ChangeAction `json:"function_added"`
-	FunctionRemoved ChangeAction `json:"function_removed"`
-	FunctionChanged ChangeAction `json:"function_changed"`
-	FunctionRenamed ChangeAction `json:"function_renamed"`
-	TypeAdded       ChangeAction `json:"type_added"`
-	TypeRemoved     ChangeAction `json:"type_removed"`
-	TypeRenamed     ChangeAction `json:"type_renamed"`
-	TypeChanged     ChangeAction `json:"type_changed"`
-	EnumCaseAdded   ChangeAction `json:"enum_case_added"`
-	EventAdded      ChangeAction `json:"event_added"`
-	EventRemoved    ChangeAction `json:"event_removed"`
-	EventRenamed    ChangeAction `json:"event_renamed"`
-	EventChanged    ChangeAction `json:"event_changed"`
+	FunctionAdded         ChangeAction `json:"function_added"`
+	FunctionRemoved       ChangeAction `json:"function_removed"`
+	FunctionChanged       ChangeAction `json:"function_changed"`
+	FunctionRenamed       ChangeAction `json:"function_renamed"`
+	TypeAdded             ChangeAction `json:"type_added"`
+	TypeRemoved           ChangeAction `json:"type_removed"`
+	TypeRenamed           ChangeAction `json:"type_renamed"`
+	TypeChanged           ChangeAction `json:"type_changed"`
+	EnumCaseAdded         ChangeAction `json:"enum_case_added"`
+	EnumCaseValueChanged  ChangeAction `json:"enum_case_value_changed"`
+	EventAdded            ChangeAction `json:"event_added"`
+	EventRemoved          ChangeAction `json:"event_removed"`
+	EventRenamed          ChangeAction `json:"event_renamed"`
+	EventChanged          ChangeAction `json:"event_changed"`
 }
 
 // CompatibilityPolicy is the resolved rule set echoed by the API.

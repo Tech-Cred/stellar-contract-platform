@@ -8,6 +8,7 @@
 //! CI. Ordering of imports, exports, and custom sections follows module order,
 //! which is meaningful for WASM.
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::Path;
 
@@ -288,10 +289,34 @@ pub fn validate(bytes: &[u8]) -> Result<()> {
             "input exceeds the {MAX_WASM_BYTES} byte limit"
         )));
     }
+    check_duplicate_export_names(bytes)?;
     Validator::new()
         .validate_all(bytes)
         .map(|_| ())
         .map_err(|error| ObservatoryError::wasm(error.to_string()))
+}
+
+fn duplicate_export_error(name: &str) -> ObservatoryError {
+    ObservatoryError::wasm(format!(
+        "duplicate export name `{name}` (duplicate count: 2)"
+    ))
+}
+
+fn check_duplicate_export_names(bytes: &[u8]) -> Result<()> {
+    let mut names = HashSet::new();
+    for payload in Parser::new(0).parse_all(bytes) {
+        if let Payload::ExportSection(reader) =
+            payload.map_err(|error| ObservatoryError::wasm(error.to_string()))?
+        {
+            for export in reader {
+                let export = export.map_err(|error| ObservatoryError::wasm(error.to_string()))?;
+                if !names.insert(export.name.to_string()) {
+                    return Err(duplicate_export_error(export.name));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Inspect a WASM module without executing it.
@@ -326,6 +351,7 @@ pub fn inspect(bytes: &[u8]) -> Result<WasmReport> {
     let mut types: Vec<Option<FunctionSignature>> = Vec::new();
     let mut imported_function_types: Vec<u32> = Vec::new();
     let mut defined_function_types: Vec<u32> = Vec::new();
+    let mut export_names = HashSet::new();
 
     for payload in Parser::new(0).parse_all(bytes) {
         let payload = payload.map_err(|error| ObservatoryError::wasm(error.to_string()))?;
@@ -460,6 +486,9 @@ pub fn inspect(bytes: &[u8]) -> Result<WasmReport> {
                     }
                     let export =
                         export.map_err(|error| ObservatoryError::wasm(error.to_string()))?;
+                    if !export_names.insert(export.name.to_string()) {
+                        return Err(duplicate_export_error(export.name));
+                    }
                     let kind = external_kind(&export.kind);
                     let signature = if kind == "func" {
                         Some(resolve_function_signature(
@@ -929,6 +958,18 @@ mod tests {
         let error = dump_custom_section(&module, "big").unwrap_err();
         assert!(matches!(error, ObservatoryError::InvalidInput(_)));
         assert!(error.to_string().contains("dump limit"));
+    }
+
+    #[test]
+    fn rejects_duplicate_export_names_in_inspection_and_validation() {
+        let wasm = wat::parse_str(r#"(module (func (export "shared")) (func (export "shared")))"#)
+            .unwrap();
+
+        for error in [inspect(&wasm).unwrap_err(), validate(&wasm).unwrap_err()] {
+            assert_eq!(error.code(), observatory_core::ErrorCode::Wasm);
+            assert!(error.to_string().contains("`shared`"), "{error}");
+            assert!(error.to_string().contains("duplicate count: 2"), "{error}");
+        }
     }
 
     #[test]

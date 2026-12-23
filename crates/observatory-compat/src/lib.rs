@@ -17,6 +17,7 @@
 //! | Renaming a type (identical shape) | incompatible |
 //! | Changing a type definition | incompatible |
 //! | Adding a case to an enum (or error enum) | incompatible |
+//! | Changing an enum case discriminant value | incompatible |
 //! | Removing an event | incompatible |
 //! | Renaming an event (identical shape) | incompatible |
 //! | Changing an event | incompatible |
@@ -31,6 +32,8 @@
 //! exhaustively (or decode a closed set of cases) can break when a new case
 //! appears. It has its own `enum_case_added` rule so projects whose consumers
 //! tolerate new cases can relax it without relaxing other type changes.
+//! Changing a case discriminant value is tracked as `enum_case_value_changed`
+//! and remains breaking under every preset unless explicitly overridden.
 //!
 //! If the baseline interface is empty there is nothing to compare against, so
 //! the status is [`CompatibilityStatus::Unknown`] rather than a false verdict.
@@ -133,7 +136,8 @@ impl Default for CompatibilityPolicy {
 impl CompatibilityPolicy {
     /// The default strict policy: removals, renames, and changes are breaking;
     /// additions are notes, except enum case additions, which are breaking by
-    /// default.
+    /// default. Enum case discriminant value changes are also breaking under
+    /// every preset unless explicitly overridden.
     #[must_use]
     pub fn strict() -> Self {
         let mut rules: BTreeMap<ChangeKind, ChangeAction> = ChangeKind::ALL
@@ -148,6 +152,7 @@ impl CompatibilityPolicy {
             ChangeKind::TypeRenamed,
             ChangeKind::TypeChanged,
             ChangeKind::EnumCaseAdded,
+            ChangeKind::EnumCaseValueChanged,
             ChangeKind::EventRemoved,
             ChangeKind::EventRenamed,
             ChangeKind::EventChanged,
@@ -176,6 +181,7 @@ impl CompatibilityPolicy {
             ChangeKind::TypeRemoved,
             ChangeKind::TypeRenamed,
             ChangeKind::TypeChanged,
+            ChangeKind::EnumCaseValueChanged,
             ChangeKind::EventRemoved,
             ChangeKind::EventRenamed,
             ChangeKind::EventChanged,
@@ -185,16 +191,18 @@ impl CompatibilityPolicy {
         Self { rules }
     }
 
-    /// A lenient policy that treats all changes as non-breaking notes.
+    /// A lenient policy that treats changes as non-breaking notes, except enum
+    /// case discriminant value changes, which remain breaking by default.
     ///
     /// This is useful only when downstream consumers are known to tolerate any
     /// interface change; use it deliberately.
     #[must_use]
     pub fn lenient() -> Self {
-        let rules = ChangeKind::ALL
+        let mut rules: BTreeMap<ChangeKind, ChangeAction> = ChangeKind::ALL
             .into_iter()
             .map(|kind| (kind, ChangeAction::Note))
             .collect();
+        rules.insert(ChangeKind::EnumCaseValueChanged, ChangeAction::Breaking);
         Self { rules }
     }
 
@@ -238,6 +246,7 @@ impl CompatibilityPolicy {
                     .get("enum_case_addition_is_breaking")
                     .copied()
                     .unwrap_or_else(|| breaking("type_change_is_breaking")),
+                ChangeKind::EnumCaseValueChanged => breaking("type_change_is_breaking"),
                 ChangeKind::EventRemoved | ChangeKind::EventRenamed => {
                     breaking("event_removal_is_breaking")
                 }
@@ -708,6 +717,33 @@ mod tests {
     }
 
     #[test]
+    fn enum_case_value_changes_are_breaking_under_strict_and_lenient_policies() {
+        let old = interface(vec![spec_enum("Status", &[("Active", 0)])]);
+        let new = interface(vec![spec_enum("Status", &[("Active", 1)])]);
+
+        for policy in [
+            CompatibilityPolicy::strict(),
+            CompatibilityPolicy::lenient(),
+        ] {
+            let assessment = assess(&old, &new, policy);
+            assert_eq!(assessment.status, CompatibilityStatus::Incompatible);
+            assert!(assessment
+                .reasons
+                .iter()
+                .any(|reason| reason.breaking && reason.path == "type::Status"));
+        }
+
+        let overridden = CompatibilityPolicy::lenient()
+            .with_action(ChangeKind::EnumCaseValueChanged, ChangeAction::Note);
+        let overridden: CompatibilityPolicy =
+            serde_json::from_value(serde_json::to_value(overridden).unwrap()).unwrap();
+        assert_eq!(
+            assess(&old, &new, overridden).status,
+            CompatibilityStatus::Compatible
+        );
+    }
+
+    #[test]
     fn empty_baseline_is_unknown() {
         let new = interface(vec![spec_function("a", &[], None)]);
         let assessment = assess(
@@ -758,8 +794,18 @@ mod tests {
                 strict.rules().get(&kind).copied(),
                 Some(strict.action(kind))
             );
-            assert_eq!(lenient.action(kind), ChangeAction::Note);
-            assert!(!lenient.is_breaking(kind), "{}", kind.as_str());
+            let expected_lenient = if kind == ChangeKind::EnumCaseValueChanged {
+                ChangeAction::Breaking
+            } else {
+                ChangeAction::Note
+            };
+            assert_eq!(lenient.action(kind), expected_lenient);
+            assert_eq!(
+                lenient.is_breaking(kind),
+                kind == ChangeKind::EnumCaseValueChanged,
+                "{}",
+                kind.as_str()
+            );
             let expected_breaking = !matches!(
                 kind,
                 ChangeKind::FunctionAdded | ChangeKind::TypeAdded | ChangeKind::EventAdded
@@ -781,7 +827,7 @@ mod tests {
             for other in ChangeKind::ALL {
                 assert_eq!(
                     policy.is_breaking(other),
-                    other == kind,
+                    other == kind || other == ChangeKind::EnumCaseValueChanged,
                     "{} vs {}",
                     kind.as_str(),
                     other.as_str()
@@ -863,9 +909,11 @@ mod tests {
             CompatibilityPolicy::strict()
         );
         let lenient = strict.replace("true", "false");
+        let lenient_policy = CompatibilityPolicy::lenient()
+            .with_action(ChangeKind::EnumCaseValueChanged, ChangeAction::Note);
         assert_eq!(
             serde_json::from_str::<CompatibilityPolicy>(&lenient).unwrap(),
-            CompatibilityPolicy::lenient()
+            lenient_policy
         );
         let missing = r#"{"function_removal_is_breaking": false}"#;
         let error = serde_json::from_str::<CompatibilityPolicy>(missing).unwrap_err();

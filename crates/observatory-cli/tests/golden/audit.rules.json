@@ -81,7 +81,7 @@
       },
       {
         "default_severity": "ERROR",
-        "description": "Function parameter references an unknown type",
+        "description": "Function parameter or return type references an unknown type",
         "experimental": false,
         "id": "function.unknown-type"
       },
@@ -156,11 +156,17 @@
         "description": "Struct declares a field more than once",
         "experimental": true,
         "id": "type.duplicate-field"
+      },
+      {
+        "default_severity": "ERROR",
+        "description": "Type or event declaration references an unknown type",
+        "experimental": false,
+        "id": "type.unknown-type"
       }
     ]
   },
   "kind": "audit.rules",
-  "schema_version": "1.0",
+  "schema_version": "1.1",
   "tool": "stellar-contract-platform",
   "version": "<version>"
 }

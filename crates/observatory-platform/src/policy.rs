@@ -75,6 +75,7 @@ rules:
   type_renamed: note
   type_changed: note
   enum_case_added: note
+  enum_case_value_changed: note
   event_added: note
   event_removed: note
   event_renamed: note
@@ -83,6 +84,7 @@ rules:
         let policy = parse_policy(yaml, ConfigFormat::Yaml).unwrap();
         assert!(policy.is_breaking(observatory_compat::ChangeKind::FunctionAdded));
         assert!(!policy.is_breaking(observatory_compat::ChangeKind::FunctionChanged));
+        assert!(!policy.is_breaking(observatory_compat::ChangeKind::EnumCaseValueChanged));
     }
 
     #[test]
@@ -130,7 +132,10 @@ rules:
         );
         assert_eq!(
             parse_policy(LENIENT_YAML, ConfigFormat::Yaml).unwrap(),
-            CompatibilityPolicy::lenient()
+            CompatibilityPolicy::lenient().with_action(
+                observatory_compat::ChangeKind::EnumCaseValueChanged,
+                observatory_compat::ChangeAction::Note,
+            )
         );
         let json = r#"{
                 "function_removal_is_breaking": false,
@@ -142,7 +147,10 @@ rules:
             }"#;
         assert_eq!(
             parse_policy(json, ConfigFormat::Json).unwrap(),
-            CompatibilityPolicy::lenient()
+            CompatibilityPolicy::lenient().with_action(
+                observatory_compat::ChangeKind::EnumCaseValueChanged,
+                observatory_compat::ChangeAction::Note,
+            )
         );
     }
 }
