@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Tech-Cred/stellar-contract-platform/blob/main/docs/schemas/rpc.health.schema.json",
+  "title": "RPC health report",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "kind", "tool", "version", "data"],
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "kind": { "const": "rpc.health" },
+    "tool": { "const": "stellar-contract-platform" },
+    "version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+" },
+    "data": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reachable", "endpoint", "endpoint_class", "latency_ms", "health"],
+      "properties": {
+        "reachable": { "const": true },
+        "endpoint": { "type": "string" },
+        "endpoint_class": {
+          "type": "string",
+          "description": "Address class of the resolved endpoint (ssrf classification), `mock` for a fixture transport, or `mixed` when resolved addresses span classes."
+        },
+        "latency_ms": { "type": "integer", "minimum": 0 },
+        "health": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "latestLedger",
+            "latestLedgerCloseTime",
+            "oldestLedger",
+            "oldestLedgerCloseTime",
+            "ledgerRetentionWindow"
+          ],
+          "properties": {
+            "status": { "type": "string" },
+            "latestLedger": { "type": "integer", "minimum": 0 },
+            "latestLedgerCloseTime": { "type": "string" },
+            "oldestLedger": { "type": "integer", "minimum": 0 },
+            "oldestLedgerCloseTime": { "type": "string" },
+            "ledgerRetentionWindow": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
+    }
+  }
+}

@@ -549,6 +549,23 @@ mod tests {
                 }),
             ),
             (
+                "rpc.health",
+                serde_json::json!({
+                    "reachable": true,
+                    "endpoint": "https://rpc.example.org",
+                    "endpoint_class": "public",
+                    "latency_ms": 12,
+                    "health": {
+                        "status": "healthy",
+                        "latestLedger": 3730763,
+                        "latestLedgerCloseTime": "1784671485",
+                        "oldestLedger": 3609804,
+                        "oldestLedgerCloseTime": "1784065656",
+                        "ledgerRetentionWindow": 120960,
+                    },
+                }),
+            ),
+            (
                 "doctor",
                 serde_json::json!({
                     "tool": TOOL_NAME,

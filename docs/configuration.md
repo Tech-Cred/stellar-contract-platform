@@ -200,7 +200,7 @@ Events are redacted before being appended as JSON lines. The active file is
 | `api.audit_log.retained_files` | Total number of audit files kept, including the active file; defaults to 5. |
 | `audit.enabled` | Rule allow-list for `inspect --security`; defaults to every non-experimental rule. |
 | `audit.severity` | Per-rule `WARN`/`ERROR` overrides for `inspect --security`. |
-| `rpc.endpoint` | Default endpoint for `deployment inspect`, `verify artifact`, `verify interface`, and `events` live RPC when neither `--rpc-url` nor a profile overrides it (requires a CLI built with `--features live`; otherwise fixtures are required). |
+| `rpc.endpoint` | Default endpoint for `rpc health`, `deployment inspect`, `verify artifact`, `verify interface`, and `events` live RPC when neither `--rpc-url` nor a profile overrides it (requires a CLI built with `--features live`; otherwise fixtures or `--rpc-fixture` are required). |
 | `rpc.connect_timeout_secs` | Connect timeout for RPC requests; defaults to 10 seconds. Zero is rejected. |
 | `rpc.read_timeout_secs` | Read timeout for RPC response headers and body; defaults to 30 seconds. Zero is rejected. |
 | `rpc.cache.enabled` | Enables bounded TTL caching for successful `getNetwork`, `getLedgerEntries`, and `getContractData` responses. Disabled by default; errors are never cached. |

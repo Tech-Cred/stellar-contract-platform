@@ -1391,6 +1391,7 @@ fn rpc_commands_without_fixture_report_missing_live_feature() {
             url,
         ],
         vec!["events", "--rpc-url", url],
+        vec!["rpc", "health", "--rpc-url", url],
     ];
     for args in cases {
         binary()
@@ -1526,6 +1527,73 @@ fn rpc_network_uses_selected_profile_and_redacts_endpoint_query() {
     assert_eq!(report["data"]["endpoint_host"], "testnet.example.org");
     assert_eq!(report["data"]["matches_expected"], true);
     assert!(!String::from_utf8_lossy(&output).contains("SECRET"));
+}
+
+#[test]
+fn rpc_health_fixture_reports_health_latency_and_class() {
+    let fixture = r#"{"getHealth":{"status":"healthy","latestLedger":3730763,"latestLedgerCloseTime":"1784671485","oldestLedger":3609804,"oldestLedgerCloseTime":"1784065656","ledgerRetentionWindow":120960}}"#;
+    let file = write_temp(fixture.as_bytes(), ".json");
+    let path = file.path().to_str().unwrap();
+    let output = binary()
+        .args(["rpc", "health", "--rpc-fixture", path, "--json"])
+        .output()
+        .expect("run rpc health");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let document: Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
+    assert_eq!(document["kind"], "rpc.health");
+    assert_eq!(document["data"]["reachable"], true);
+    assert_eq!(document["data"]["endpoint_class"], "mock");
+    assert!(document["data"]["latency_ms"].is_u64());
+    assert_eq!(document["data"]["health"]["status"], "healthy");
+    assert_eq!(document["data"]["health"]["latestLedger"], 3730763);
+    assert_eq!(document["data"]["health"]["oldestLedger"], 3609804);
+    assert_eq!(document["data"]["health"]["ledgerRetentionWindow"], 120960);
+
+    binary()
+        .args(["rpc", "health", "--rpc-fixture", path])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("endpoint_class: mock"))
+        .stdout(predicate::str::contains("reachable: true"))
+        .stdout(predicate::str::contains("latency_ms:"))
+        .stdout(predicate::str::contains("status: healthy"))
+        .stdout(predicate::str::contains("latest_ledger: 3730763"));
+}
+
+#[test]
+fn rpc_health_fixture_errors_use_standard_error_reports() {
+    let fixture = r#"{"getHealth":{"__error":{"code":-32000,"message":"unavailable"}}}"#;
+    let file = write_temp(fixture.as_bytes(), ".json");
+    binary()
+        .args([
+            "rpc",
+            "health",
+            "--rpc-fixture",
+            file.path().to_str().unwrap(),
+        ])
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("rpc error"))
+        .stderr(predicate::str::contains("unavailable"));
+
+    let malformed = write_temp(
+        br#"{"getHealth":{"status":"healthy","latestLedger":1}}"#,
+        ".json",
+    );
+    binary()
+        .args([
+            "rpc",
+            "health",
+            "--rpc-fixture",
+            malformed.path().to_str().unwrap(),
+        ])
+        .assert()
+        .code(4)
+        .stderr(predicate::str::contains("getHealth"));
 }
 
 #[cfg(feature = "live")]
@@ -1696,6 +1764,122 @@ fn live_rpc_rejects_ssrf_blocked_endpoint_before_connecting() {
         .code(2)
         .stderr(predicate::str::contains("169.254.169.254"))
         .stderr(predicate::str::contains("blocked by the SSRF policy"));
+}
+
+#[cfg(feature = "live")]
+#[test]
+fn rpc_health_live_loopback_honors_config_and_profile_endpoints() {
+    let fixture = r#"{"getHealth":{"status":"healthy","latestLedger":3730763,"latestLedgerCloseTime":"1784671485","oldestLedger":3609804,"oldestLedgerCloseTime":"1784065656","ledgerRetentionWindow":120960}}"#;
+    let url = serve_rpc_fixture(fixture);
+    let output = binary()
+        .args(["rpc", "health", "--rpc-url", &url, "--json"])
+        .output()
+        .expect("run rpc health");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let document: Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
+    assert_eq!(document["kind"], "rpc.health");
+    assert_eq!(document["data"]["reachable"], true);
+    assert_eq!(document["data"]["endpoint_class"], "loopback");
+    assert!(document["data"]["latency_ms"].is_u64());
+    assert_eq!(document["data"]["health"]["latestLedger"], 3730763);
+
+    let config = write_temp(format!("rpc:\n  endpoint: {url}\n").as_bytes(), ".yml");
+    binary()
+        .args([
+            "rpc",
+            "health",
+            "--config",
+            config.path().to_str().unwrap(),
+            "--json",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"endpoint_class\": \"loopback\""));
+
+    let profile_config = write_temp(
+        format!(
+            "rpc:\n  endpoint: http://127.0.0.1:1\nprofiles:\n  testnet:\n    endpoint: {url}\n"
+        )
+        .as_bytes(),
+        ".yml",
+    );
+    binary()
+        .args([
+            "rpc",
+            "health",
+            "--config",
+            profile_config.path().to_str().unwrap(),
+            "--profile",
+            "testnet",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"endpoint_class\": \"loopback\""));
+}
+
+#[cfg(feature = "live")]
+#[test]
+fn rpc_health_live_ssrf_rejection_is_distinct() {
+    let output = binary()
+        .args(["rpc", "health", "--rpc-url", "https://169.254.169.254"])
+        .output()
+        .expect("run rpc health");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("169.254.169.254"), "{stderr}");
+    assert!(stderr.contains("SSRF policy"), "{stderr}");
+    assert!(!stderr.contains("timed out"), "{stderr}");
+}
+
+#[cfg(feature = "live")]
+#[test]
+fn rpc_health_live_unreachable_and_timeout_are_distinct() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let address = listener.local_addr().expect("local address");
+    drop(listener);
+    let unreachable = binary()
+        .args(["rpc", "health", "--rpc-url", &format!("http://{address}")])
+        .output()
+        .expect("run rpc health");
+    assert_eq!(unreachable.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&unreachable.stderr);
+    assert!(stderr.contains("RPC transport"), "{stderr}");
+    assert!(!stderr.contains("timed out"), "{stderr}");
+    assert!(!stderr.contains("SSRF"), "{stderr}");
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind slow loopback");
+    let address = listener.local_addr().expect("local address");
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                drop(stream);
+            });
+        }
+    });
+    let config = write_temp(b"rpc:\n  read_timeout_secs: 1\n", ".yml");
+    let timed_out = binary()
+        .args([
+            "rpc",
+            "health",
+            "--rpc-url",
+            &format!("http://{address}"),
+            "--config",
+            config.path().to_str().unwrap(),
+        ])
+        .output()
+        .expect("run rpc health");
+    assert_eq!(timed_out.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&timed_out.stderr);
+    assert!(stderr.contains("timed out"), "{stderr}");
+    assert!(stderr.contains("read 1s"), "{stderr}");
+    assert!(!stderr.contains("connection failed"), "{stderr}");
+    assert!(!stderr.contains("SSRF"), "{stderr}");
 }
 
 #[test]
