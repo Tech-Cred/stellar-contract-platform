@@ -50,6 +50,10 @@ pub const MAX_EVENT_XDR_BYTES: usize = 1024 * 1024;
 /// Maximum number of custom sections retained in an inspection report.
 pub const MAX_CUSTOM_SECTIONS: usize = 4096;
 
+/// Maximum number of name entries (function and type names combined) retained
+/// from a WASM `name` custom section in an inspection report.
+pub const MAX_NAME_ENTRIES: usize = 4096;
+
 /// Maximum number of imports retained in an inspection report.
 pub const MAX_IMPORTS: usize = 100_000;
 

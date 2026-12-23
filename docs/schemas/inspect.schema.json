@@ -146,6 +146,20 @@
                 }
               }
             },
+            "module_name": {
+              "type": "string",
+              "description": "Module name from the WASM name custom section, when present and valid; omitted otherwise."
+            },
+            "function_names": {
+              "type": "object",
+              "description": "Function names keyed by function index from the WASM name custom section, when present and valid; omitted otherwise.",
+              "additionalProperties": { "type": "string" }
+            },
+            "type_names": {
+              "type": "object",
+              "description": "Type names keyed by type index from the WASM name custom section, when present and valid; omitted otherwise.",
+              "additionalProperties": { "type": "string" }
+            },
             "code_section_bytes": { "type": "integer", "minimum": 0 },
             "has_contract_spec": { "type": "boolean" },
             "contract_spec_bytes": { "type": ["integer", "null"], "minimum": 0 },

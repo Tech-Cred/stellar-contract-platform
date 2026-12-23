@@ -28,6 +28,9 @@ code sections, so an invalid body can still be inspected.
 | `exports` | Name, kind, and an optional resolved function `signature` (`params` and `results` value type names), in module order. |
 | `custom_sections` | Name and payload size, in module order. |
 | `producers` | Build provenance from the `producers` section (`language`, `processed-by`, `sdk`), when present and valid. |
+| `module_name` | Module name from the `name` section, when present and valid. Omitted otherwise. |
+| `function_names` | Map of function index to name from the `name` section, when present and valid. Omitted otherwise. |
+| `type_names` | Map of type index to name from the `name` section, when present and valid. Omitted otherwise. |
 | `code_section_bytes` | Size of the code section. |
 | `has_contract_spec` | Whether `contractspecv0` is present. |
 | `contract_spec_bytes` | Size of that section, if present. |
@@ -48,6 +51,10 @@ code sections, so an invalid body can still be inspected.
 - The `producers` section is decoded into bounded lists (at most
   `MAX_PRODUCER_ENTRIES` entries across all categories); its absence is not an
   error, and tool names are preserved verbatim.
+- The `name` section is decoded for module, function, and type names. At most
+  `MAX_NAME_ENTRIES` function and type names combined are retained, and
+  `truncated` reports clipping. An absent or malformed `name` section never
+  fails inspection; names decoded before the malformed part are kept.
 - A 64-bit linear memory (`memory64` proposal) is reported rather than rejected.
   Soroban contracts target 32-bit linear memory, so `inspect --security` warns
   on `artifact.memory64`.
