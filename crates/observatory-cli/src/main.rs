@@ -339,6 +339,9 @@ enum DeploymentCommand {
         /// Network label for the right side.
         #[arg(long, default_value = "testnet")]
         right_network: String,
+        /// Render a Markdown report instead of text (only supported by compare).
+        #[arg(long)]
+        markdown: bool,
     },
     /// Compare every contract listed in a versioned JSON manifest.
     Manifest {
@@ -1276,6 +1279,7 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             right_wasm,
             right_fixture,
             right_network,
+            markdown,
         }) => {
             if left_wasm.as_deref().is_some_and(is_stdin)
                 && right_wasm.as_deref().is_some_and(is_stdin)
@@ -1298,13 +1302,17 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
                 right_fixture.as_deref(),
             )?;
             let comparison = observatory_deployment::compare_networks(left, right);
-            emit(
-                format,
-                cli.compact,
-                "deployment.compare",
-                &comparison,
-                || print_network_comparison(&comparison),
-            )?;
+            if *markdown && format == OutputFormat::Human {
+                print!("{}", observatory_deployment::render_markdown(&comparison));
+            } else {
+                emit(
+                    format,
+                    cli.compact,
+                    "deployment.compare",
+                    &comparison,
+                    || print_network_comparison(&comparison),
+                )?;
+            }
             Ok(ObservatoryExit::Success)
         }
         Command::Deployment(DeploymentCommand::Manifest { manifest }) => {
@@ -2937,6 +2945,12 @@ fn print_deployment(info: &observatory_deployment::DeploymentInfo) {
         "wasm_hash: {}",
         info.wasm_hash.as_deref().unwrap_or("<unknown>")
     );
+    if let Some(ledger) = info.last_modified_ledger_seq {
+        println!("last_modified_ledger_seq: {ledger}");
+    }
+    if let Some(ledger) = info.live_until_ledger_seq {
+        println!("live_until_ledger_seq: {ledger}");
+    }
     if let Some(storage) = &info.storage {
         println!(
             "storage: {} entries ({} inspected{})",
@@ -2989,6 +3003,17 @@ fn print_network_comparison(comparison: &observatory_deployment::NetworkComparis
         verdict(comparison.hash),
         comparison.left.wasm_hash.as_deref().unwrap_or("<unknown>"),
         comparison.right.wasm_hash.as_deref().unwrap_or("<unknown>")
+    );
+    println!(
+        "live_until_ledger_seq: {} vs {}",
+        comparison
+            .left
+            .live_until_ledger_seq
+            .map_or_else(|| "<unknown>".to_string(), |value| value.to_string()),
+        comparison
+            .right
+            .live_until_ledger_seq
+            .map_or_else(|| "<unknown>".to_string(), |value| value.to_string())
     );
     println!("interface: {}", verdict(comparison.interface));
     if let Some(diff) = &comparison.interface_diff {
