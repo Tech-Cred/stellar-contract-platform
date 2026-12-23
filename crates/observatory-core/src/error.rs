@@ -253,6 +253,8 @@ impl fmt::Display for ErrorCode {
 pub enum RpcErrorKind {
     /// The request never produced a JSON-RPC response (transport or I/O).
     Transport,
+    /// The response envelope violated the JSON-RPC protocol.
+    Protocol,
     /// The server could not parse the request (`-32700`).
     Parse,
     /// The request envelope was not valid JSON-RPC (`-32600`).
@@ -289,6 +291,7 @@ impl RpcErrorKind {
     pub fn as_str(self) -> &'static str {
         match self {
             RpcErrorKind::Transport => "transport",
+            RpcErrorKind::Protocol => "protocol",
             RpcErrorKind::Parse => "parse",
             RpcErrorKind::InvalidRequest => "invalid_request",
             RpcErrorKind::MethodNotFound => "method_not_found",
