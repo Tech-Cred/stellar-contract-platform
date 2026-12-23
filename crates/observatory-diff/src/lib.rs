@@ -18,6 +18,7 @@
 //! | Type removed | breaking |
 //! | Type renamed (identical shape) | breaking |
 //! | Type definition changed | breaking |
+//! | Struct field added | breaking |
 //! | Enum case added | breaking |
 //! | Type documentation only | informational |
 //! | Event added | non-breaking |
@@ -65,6 +66,8 @@ pub enum ChangeKind {
     TypeRenamed,
     /// A type changed.
     TypeChanged,
+    /// A field was appended to an existing struct.
+    StructFieldAdded,
     /// One or more cases were added to an existing enum or error enum.
     #[serde(alias = "type_enum_case_added")]
     EnumCaseAdded,
@@ -81,7 +84,7 @@ pub enum ChangeKind {
 
 impl ChangeKind {
     /// Every change kind, in stable declaration order.
-    pub const ALL: [ChangeKind; 13] = [
+    pub const ALL: [ChangeKind; 14] = [
         ChangeKind::FunctionAdded,
         ChangeKind::FunctionRemoved,
         ChangeKind::FunctionChanged,
@@ -90,6 +93,7 @@ impl ChangeKind {
         ChangeKind::TypeRemoved,
         ChangeKind::TypeRenamed,
         ChangeKind::TypeChanged,
+        ChangeKind::StructFieldAdded,
         ChangeKind::EnumCaseAdded,
         ChangeKind::EventAdded,
         ChangeKind::EventRemoved,
@@ -109,6 +113,7 @@ impl ChangeKind {
             ChangeKind::TypeRemoved => "type_removed",
             ChangeKind::TypeRenamed => "type_renamed",
             ChangeKind::TypeChanged => "type_changed",
+            ChangeKind::StructFieldAdded => "struct_field_added",
             ChangeKind::EnumCaseAdded => "enum_case_added",
             ChangeKind::EventAdded => "event_added",
             ChangeKind::EventRemoved => "event_removed",
@@ -126,12 +131,13 @@ impl ChangeKind {
             ChangeKind::TypeRemoved => 4,
             ChangeKind::TypeRenamed => 5,
             ChangeKind::TypeChanged => 6,
-            ChangeKind::TypeAdded => 7,
-            ChangeKind::EnumCaseAdded => 8,
-            ChangeKind::EventRemoved => 9,
-            ChangeKind::EventRenamed => 10,
-            ChangeKind::EventChanged => 11,
-            ChangeKind::EventAdded => 12,
+            ChangeKind::StructFieldAdded => 7,
+            ChangeKind::TypeAdded => 8,
+            ChangeKind::EnumCaseAdded => 9,
+            ChangeKind::EventRemoved => 10,
+            ChangeKind::EventRenamed => 11,
+            ChangeKind::EventChanged => 12,
+            ChangeKind::EventAdded => 13,
         }
     }
 }
@@ -729,7 +735,20 @@ fn diff_types(old: &ContractInterface, new: &ContractInterface, out: &mut Vec<Ch
                             render_added_cases(&added)
                         ),
                     ),
-                    None => (ChangeKind::TypeChanged, format!("type `{name}` changed")),
+                    None => match struct_field_additions(old_entry, new_entry) {
+                        Some(added) => (
+                            ChangeKind::StructFieldAdded,
+                            format!(
+                                "struct `{name}` added field(s): {}",
+                                added
+                                    .iter()
+                                    .map(|(field, _)| field.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                        ),
+                        None => (ChangeKind::TypeChanged, format!("type `{name}` changed")),
+                    },
                 };
                 out.push(Change {
                     kind,
@@ -994,6 +1013,7 @@ struct TypeEntry {
     docs: String,
     class: TypeClass,
     enum_cases: Vec<(String, u32)>,
+    struct_fields: Vec<(String, String)>,
 }
 
 fn type_map(interface: &ContractInterface) -> std::collections::BTreeMap<String, TypeEntry> {
@@ -1007,6 +1027,11 @@ fn type_map(interface: &ContractInterface) -> std::collections::BTreeMap<String,
                 docs: struct_docs_key(item),
                 class: TypeClass::Struct,
                 enum_cases: Vec::new(),
+                struct_fields: item
+                    .fields
+                    .iter()
+                    .map(|field| (field.name.clone(), field.ty.to_string()))
+                    .collect(),
             },
         );
     }
@@ -1019,6 +1044,7 @@ fn type_map(interface: &ContractInterface) -> std::collections::BTreeMap<String,
                 docs: union_docs_key(item),
                 class: TypeClass::Union,
                 enum_cases: Vec::new(),
+                struct_fields: Vec::new(),
             },
         );
     }
@@ -1031,6 +1057,7 @@ fn type_map(interface: &ContractInterface) -> std::collections::BTreeMap<String,
                 docs: enum_docs_key(&item.doc, &item.cases),
                 class: TypeClass::Enum,
                 enum_cases: enum_case_pairs(&item.cases),
+                struct_fields: Vec::new(),
             },
         );
     }
@@ -1043,6 +1070,7 @@ fn type_map(interface: &ContractInterface) -> std::collections::BTreeMap<String,
                 docs: enum_docs_key(&item.doc, &item.cases),
                 class: TypeClass::ErrorEnum,
                 enum_cases: enum_case_pairs(&item.cases),
+                struct_fields: Vec::new(),
             },
         );
     }
@@ -1080,6 +1108,17 @@ fn enum_case_additions(old: &TypeEntry, new: &TypeEntry) -> Option<Vec<(String, 
     } else {
         Some(added)
     }
+}
+
+fn struct_field_additions(old: &TypeEntry, new: &TypeEntry) -> Option<Vec<(String, String)>> {
+    if old.class != TypeClass::Struct
+        || new.class != TypeClass::Struct
+        || new.struct_fields.len() <= old.struct_fields.len()
+        || !new.struct_fields.starts_with(&old.struct_fields)
+    {
+        return None;
+    }
+    Some(new.struct_fields[old.struct_fields.len()..].to_vec())
 }
 
 fn render_added_cases(cases: &[(String, u32)]) -> String {

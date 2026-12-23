@@ -21,6 +21,7 @@
 //! | Renaming an event (identical shape) | incompatible |
 //! | Changing an event | incompatible |
 //! | Adding a function, type, or event | compatible |
+//! | Adding a field to an existing struct | incompatible by default |
 //! | Documentation-only changes | compatible (informational) |
 //!
 //! Any of the removal/modification rules can be relaxed through
@@ -31,6 +32,9 @@
 //! exhaustively (or decode a closed set of cases) can break when a new case
 //! appears. It has its own `enum_case_added` rule so projects whose consumers
 //! tolerate new cases can relax it without relaxing other type changes.
+//! Struct field additions have their own `struct_field_added` rule. They are
+//! breaking by default because serialized struct field order is semantic; a
+//! consumer using the previous schema cannot safely decode the new layout.
 //!
 //! If the baseline interface is empty there is nothing to compare against, so
 //! the status is [`CompatibilityStatus::Unknown`] rather than a false verdict.
@@ -147,6 +151,7 @@ impl CompatibilityPolicy {
             ChangeKind::TypeRemoved,
             ChangeKind::TypeRenamed,
             ChangeKind::TypeChanged,
+            ChangeKind::StructFieldAdded,
             ChangeKind::EnumCaseAdded,
             ChangeKind::EventRemoved,
             ChangeKind::EventRenamed,
@@ -233,7 +238,9 @@ impl CompatibilityPolicy {
                 ChangeKind::TypeRemoved | ChangeKind::TypeRenamed => {
                     breaking("type_removal_is_breaking")
                 }
-                ChangeKind::TypeChanged => breaking("type_change_is_breaking"),
+                ChangeKind::TypeChanged | ChangeKind::StructFieldAdded => {
+                    breaking("type_change_is_breaking")
+                }
                 ChangeKind::EnumCaseAdded => legacy
                     .get("enum_case_addition_is_breaking")
                     .copied()
@@ -573,6 +580,26 @@ mod tests {
     }
 
     #[test]
+    fn struct_field_additions_have_an_explicit_breaking_rule() {
+        let old = interface(vec![spec_struct("S", &[("a", ScSpecTypeDef::U32)])]);
+        let new = interface(vec![spec_struct(
+            "S",
+            &[("a", ScSpecTypeDef::U32), ("b", ScSpecTypeDef::U64)],
+        )]);
+
+        let strict = assess(&old, &new, CompatibilityPolicy::strict());
+        assert_eq!(strict.status, CompatibilityStatus::Incompatible);
+        assert!(strict
+            .diff
+            .changes
+            .iter()
+            .any(|change| change.kind == ChangeKind::StructFieldAdded));
+
+        let additive = assess(&old, &new, CompatibilityPolicy::additive());
+        assert_eq!(additive.status, CompatibilityStatus::Compatible);
+    }
+
+    #[test]
     fn legacy_enum_case_flag_overrides_type_change_flag() {
         let legacy = r#"{
             "function_removal_is_breaking": true,
@@ -627,6 +654,7 @@ mod tests {
             (TypeRemoved, true),
             (TypeRenamed, true),
             (TypeChanged, true),
+            (StructFieldAdded, false),
             (EnumCaseAdded, false),
             (EventRemoved, true),
             (EventRenamed, true),
