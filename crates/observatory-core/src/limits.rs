@@ -62,6 +62,9 @@ pub const MAX_TABLES: usize = 4096;
 /// Maximum number of memories retained in an inspection report.
 pub const MAX_MEMORIES: usize = 4096;
 
+/// Maximum number of global details retained in an inspection report.
+pub const MAX_GLOBALS: usize = 100_000;
+
 /// Maximum number of data segment summaries retained in an inspection report.
 pub const MAX_DATA_SEGMENTS: usize = 100_000;
 
