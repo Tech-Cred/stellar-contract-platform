@@ -53,11 +53,14 @@
     "finding": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["id", "severity", "message", "path", "experimental"],
+      "required": ["id", "severity", "confidence", "message", "evidence", "recommendation", "path", "experimental"],
       "properties": {
         "id": { "type": "string" },
         "severity": { "enum": ["WARN", "ERROR"] },
+        "confidence": { "enum": ["LOW", "MEDIUM", "HIGH"] },
         "message": { "type": "string" },
+        "evidence": { "type": "string" },
+        "recommendation": { "type": "string" },
         "path": { "type": ["string", "null"] },
         "experimental": { "type": "boolean" }
       }
