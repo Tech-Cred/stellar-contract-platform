@@ -30,6 +30,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `0` exit when omitted. Additive-only diffs always pass; `warning` gates on
   informational notices and breaking changes, independent of compatibility
   policy. See `docs/cli.md` (#214).
+- Compatibility: union case additions are classified as `union_case_added`,
+  breaking by default under `strict` and relaxable independently through the
+  `union_case_added` policy rule or the legacy
+  `union_case_addition_is_breaking` flag. Decoders that exhaustively handle a
+  closed set of cases may reject new values. See `docs/compatibility.md` and
+  `docs/interface-diff.md` (#80).
 - Deployment: `deployment manifest` compares multiple named contracts in one
   deterministic report, with a versioned, strictly validated manifest, an
   overall summary, per-contract verdicts, and isolated per-entry errors. See

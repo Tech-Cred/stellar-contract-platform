@@ -52,6 +52,7 @@ with reasons. It is intentionally not a boolean.
 | Changing a type definition | incompatible | note | incompatible |
 | Adding a case to an enum or error enum | incompatible | note | compatible |
 | Changing an enum case discriminant value | incompatible | incompatible | incompatible |
+| Adding a case to a union | incompatible | note | compatible |
 | Removing an event | incompatible | note | incompatible |
 | Renaming an event (identical shape) | incompatible | note | incompatible |
 | Changing an event | incompatible | note | incompatible |
@@ -59,8 +60,8 @@ with reasons. It is intentionally not a boolean.
 | Documentation-only change | compatible | compatible | compatible |
 
 The `additive` preset (`--policy additive`) expresses additive-only evolution:
-new functions, types, events, and enum cases are compatible, while any removal
-or modification of existing public surface is breaking. It is a distinct,
+new functions, types, events, and enum or union cases are compatible, while any
+removal or modification of existing public surface is breaking. It is a distinct,
 documented policy name for projects whose contract is explicitly "additions
 allowed, changes forbidden".
 
@@ -74,6 +75,14 @@ cases are appended or inserted. A case discriminant value change has its own
 `enum_case_value_changed` rule and is breaking under every preset by default,
 including `lenient`; an explicit policy rule can override it. The diff uses
 that kind when case names are unchanged and at least one value differs.
+
+Adding a union case is likewise breaking under `strict` (the default): decoders
+that exhaustively handle a closed set of union cases may reject values carrying
+the new case. It has its own `union_case_added` rule, classified separately from
+`type_changed` only when the change is purely additive (existing cases keep
+their names, payload types, and relative order). Projects whose consumers
+tolerate new union cases can relax `union_case_added` alone without relaxing
+other type changes.
 
 Relaxing a rule does **not** hide the change: it is reported as a non-breaking
 note with its path and explanation.
@@ -119,6 +128,7 @@ rules:
   type_changed: breaking
   enum_case_added: breaking
   enum_case_value_changed: breaking
+  union_case_added: breaking
   event_added: note
   event_removed: breaking
   event_renamed: breaking
@@ -139,6 +149,7 @@ type_renamed = "breaking"
 type_changed = "breaking"
 enum_case_added = "breaking"
 enum_case_value_changed = "breaking"
+union_case_added = "breaking"
 event_added = "note"
 event_removed = "breaking"
 event_renamed = "breaking"
@@ -146,11 +157,11 @@ event_changed = "breaking"
 ```
 
 The strict preset is the document above; the additive preset is the same map
-except `enum_case_added` is `note` (additions are `note`, removals and
-modifications are `breaking`). The lenient preset sets every kind to `note`
-except `enum_case_value_changed`, which remains `breaking`. The presets are
-built from the same rule map, and `--policy` and `--policy-file` cannot be used
-together.
+except `enum_case_added` and `union_case_added` are `note` (additions are
+`note`, removals and modifications are `breaking`). The lenient preset sets
+every kind to `note` except `enum_case_value_changed`, which remains `breaking`.
+The presets are built from the same rule map, and `--policy` and `--policy-file`
+cannot be used together.
 
 ### Backward compatibility with legacy documents
 
@@ -171,22 +182,23 @@ event_change_is_breaking: true
 | `function_removal_is_breaking` | `function_removed` |
 | `signature_change_is_breaking` | `function_changed`, `function_renamed` |
 | `type_removal_is_breaking` | `type_removed`, `type_renamed` |
-| `type_change_is_breaking` | `type_changed`, `enum_case_added` (unless overridden), `enum_case_value_changed` |
+| `type_change_is_breaking` | `type_changed`, `enum_case_added` (unless overridden), `enum_case_value_changed`, `union_case_added` (unless overridden) |
 | `event_removal_is_breaking` | `event_removed`, `event_renamed` |
 | `event_change_is_breaking` | `event_changed` |
 
 All six legacy fields are still required, unknown fields are rejected, and
 additions are `note` in the legacy form (matching the old behavior), except
-`enum_case_added`, which follows `type_change_is_breaking` unless the optional
-`enum_case_addition_is_breaking` boolean is present. The
+`enum_case_added` and `union_case_added`, which follow `type_change_is_breaking`
+unless the optional `enum_case_addition_is_breaking` or
+`union_case_addition_is_breaking` boolean is present. The
 `enum_case_value_changed` kind also follows `type_change_is_breaking`. A
 document cannot mix `rules` with legacy boolean fields.
 
 Serialization always uses the canonical `rules` map. The `strict` preset uses
-`breaking` for every removal, rename, modification, and enum case addition,
-while the `additive` preset allows enum case additions as `note`; `lenient`
-sets every kind to `note` except `enum_case_value_changed`. `--policy` and
-`--policy-file` cannot be used together.
+`breaking` for every removal, rename, modification, and enum or union case
+addition, while the `additive` preset allows enum and union case additions as
+`note`; `lenient` sets every kind to `note` except `enum_case_value_changed`.
+`--policy` and `--policy-file` cannot be used together.
 
 An unknown field, kind, or action, a missing rule, or a non-boolean legacy value
 is an invalid-policy error (exit code `2`) whose message names the offending
@@ -240,6 +252,7 @@ assumption explicit and reviewable rather than baking it into the tool.
       "type_changed": "breaking",
       "enum_case_added": "breaking",
       "enum_case_value_changed": "breaking",
+      "union_case_added": "breaking",
       "event_added": "note",
       "event_removed": "breaking",
       "event_renamed": "breaking",

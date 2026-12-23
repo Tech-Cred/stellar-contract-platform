@@ -357,6 +357,7 @@ mod tests {
                             "type_changed": "breaking",
                             "enum_case_added": "breaking",
                             "enum_case_value_changed": "breaking",
+                            "union_case_added": "breaking",
                             "event_added": "note",
                             "event_removed": "breaking",
                             "event_renamed": "breaking",

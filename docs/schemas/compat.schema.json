@@ -108,6 +108,7 @@
                     "type_renamed",
                     "type_changed",
                     "enum_case_added",
+                    "union_case_added",
                     "enum_case_value_changed",
                     "event_added",
                     "event_removed",
@@ -194,6 +195,12 @@
                       ]
                     },
                     "event_changed": {
+                      "enum": [
+                        "breaking",
+                        "note"
+                      ]
+                    },
+                    "union_case_added": {
                       "enum": [
                         "breaking",
                         "note"
