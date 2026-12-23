@@ -72,6 +72,9 @@ pub struct EventsRequest {
     /// Only keep events of this type (`system`, `contract`, `diagnostic`).
     #[serde(default, rename = "type")]
     pub event_type: Option<String>,
+    /// Exclude diagnostic events.
+    #[serde(default)]
+    pub exclude_diagnostic: bool,
     /// Maximum number of events to return.
     #[serde(default)]
     pub limit: Option<usize>,

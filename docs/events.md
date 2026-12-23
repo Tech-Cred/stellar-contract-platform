@@ -89,6 +89,7 @@ topic, then limit. An omitted filter is a no-op.
 | `--contract <ID>` | Exact contract id match. Events without a contract id, including diagnostic events emitted outside a contract, never match. |
 | `--topic <FILTER>` | Topic filter. Plain text is a substring match against extracted topic text (symbols/strings) or rendered topics. Structured forms: `name=<text>` matches any extracted topic symbol/string exactly; `index<N>=<text>` matches the topic at 0-based position `N` exactly. Malformed structured filters (for example `name=`, `index=transfer`, or `foo=bar`) are rejected with an invalid-input error. |
 | `--type <TYPE>` | Case-insensitive event type match. `--type diagnostic` selects diagnostic events regardless of their contract id. |
+| `--exclude-diagnostic` | Exclude diagnostic events while keeping system and contract events. Composes with the other filters; unset by default. |
 | `--from-ledger <LEDGER>` | Inclusive lower bound on ledger sequence. Events without a ledger are excluded when either bound is set. |
 | `--to-ledger <LEDGER>` | Inclusive upper bound on ledger sequence. Events without a ledger are excluded when either bound is set. |
 | `--limit <N>` | Applied last. |
@@ -103,11 +104,26 @@ does not match `transfer`.
 is rejected with an invalid-input error (exit code `2`). Both bounds are
 inclusive, so `--from-ledger 10 --to-ledger 10` keeps only ledger 10.
 
-Diagnostic events are filtered by the same rules as system and contract events.
-The only behavior worth calling out is the contract filter: it matches the
-`contract_id` field exactly, so a diagnostic event with no contract id is kept
-only when no contract filter is supplied. Type and topic filters work on the
-normalized fields and do not special-case diagnostic events.
+Diagnostic events are filtered by the same rules as system and contract events,
+unless `--exclude-diagnostic` is set.
+The contract filter matches `contract_id` exactly, so a diagnostic event with
+no contract id is kept only when no contract filter is supplied. Type and topic
+filters use the normalized fields.
+
+Use `--summary` to count the filtered results by contract id and event type.
+Groups are sorted by contract id (missing ids first), then event type. The total
+is the number of records after every filter, including `--limit`; empty results
+produce a zero total and an empty group list. JSON uses the named
+`events.summary` report envelope.
+
+## CSV output
+
+`events --format csv` emits the columns `ledger`, `tx_hash`, `contract_id`,
+`event_type`, `topics`, and `data`, in that order. Scalar and topic values are
+JSON-encoded in their cells; the `data` cell contains its rendered JSON value.
+Fields containing commas, quotes, or line breaks use RFC 4180 quoting with
+embedded quotes doubled. Empty results emit only the header row. CSV is an
+events-only format and cannot be combined with `--summary`.
 
 ## Ordering
 

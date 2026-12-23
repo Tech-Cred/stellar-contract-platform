@@ -9,8 +9,8 @@ stellar-contract-platform [OPTIONS] <COMMAND>
 | Option | Description |
 | ------ | ----------- |
 | `--json` | Emit machine-readable JSON. Most commands use a report envelope; `interface` emits the canonical interface document directly. Equivalent to `--format json`; when both are given, `--json` wins. |
-| `--format <human\|json\|sarif>` | Output format; defaults to `human`, except `interface` defaults to canonical JSON. `text` is accepted as an alias for `human`. `sarif` is accepted only by `inspect --security`. |
-| `--compact` | With JSON output, emit compact JSON ending in one newline. Requires `--json` or `--format json`; rejected for text and SARIF output. Pretty JSON remains the default. |
+| `--format <human\|json\|sarif\|csv\|junit>` | Output format; defaults to `human`, except `interface` defaults to canonical JSON. `text` is accepted as an alias for `human`. `sarif` is accepted only by `inspect --security`; `csv` only by `events`; `junit` only by `verify batch`. |
+| `--compact` | With JSON output, emit each report as a single compact line ending in one newline. Requires `--json` or `--format json`; rejected for text and SARIF output. Pretty JSON remains the default. |
 | `--output <FILE>` | Write the primary command report atomically to `FILE` instead of stdout. Supports human, JSON, SARIF, and JUnit reports. Diagnostics stay on stderr and stdout stays empty. Rejected for `api serve`, directories, and symlink targets. |
 | `--config <FILE>` | Project configuration file; discovered automatically when omitted. |
 | `--profile <NAME>` | Select a per-network configuration profile. See [configuration.md](configuration.md#per-network-profiles). |
@@ -118,12 +118,21 @@ report envelope), matching `docs/schemas/interface.schema.json`. Use
 also accepts `-` for stdin and the global `--config`, `--profile`, and
 `--output` options.
 
-### `events [<FILE>] [--rpc-fixture <FILE>] [--rpc-url <URL>] [--network <NET>] [--contract <ID>] [--topic <TEXT>] [--type <TYPE>] [--from-ledger <LEDGER>] [--to-ledger <LEDGER>] [--limit <N>]`
+### `events [<FILE>] [--rpc-fixture <FILE>] [--rpc-url <URL>] [--network <NET>] [--contract <ID>] [--topic <TEXT>] [--type <TYPE>] [--exclude-diagnostic] [--from-ledger <LEDGER>] [--to-ledger <LEDGER>] [--limit <N>] [--summary]`
 
 Decodes an event fixture and filters it. `--from-ledger` and `--to-ledger` are
 inclusive ledger-sequence bounds; events without a ledger are excluded when
 either bound is set. The range is validated (`from <= to`); an inverted range
 is an invalid-input error (exit code `2`). `--limit` is applied last.
+`--exclude-diagnostic` removes diagnostic events. `--summary` reports counts
+grouped by contract id and event type after all filters (including `--limit`);
+JSON output uses the `events.summary` report envelope.
+`--format csv` emits a header and one row per selected event with stable columns
+`ledger`, `tx_hash`, `contract_id`, `event_type`, `topics`, and `data`. Each
+value is encoded as JSON in its cell and CSV quoting follows RFC 4180; empty
+results produce the header only. CSV is limited to `events` and cannot be
+combined with `--summary`. As elsewhere, `--json` takes precedence over
+`--format`.
 
 `--rpc-fixture` reads a mock `getEvents` JSON-RPC fixture and paginates it
 offline: provide a `{ "__sequence": [page1, page2, ...] }` fixture where each
@@ -135,6 +144,18 @@ network's default RPC URL. The live path applies endpoint validation and the
 SSRF policy before any request. Without the `live` feature, omitting
 `--rpc-fixture` and the file fails with an actionable usage error (exit `2`).
 The default unit test suite stays offline.
+
+### `rpc network [--rpc-fixture <FILE>] [--rpc-url <URL>] [--network <NET>]`
+
+Calls `getNetwork` and reports the endpoint host, passphrase, and protocol
+version. The endpoint is selected from `--rpc-url`, the selected profile's
+`rpc.endpoint`, or the network default. Only the host is displayed; credentials
+are rejected and URL paths, queries, and fragments are never echoed. The
+reported passphrase is compared with the configured or selected network.
+Mismatches produce a warning in text and JSON output but exit successfully
+(exit `0`), allowing this command to be used as a diagnostic check. RPC and
+configuration errors remain failures (exit `2`). Use `--rpc-fixture` to run
+offline; live requests require a build with `--features live`.
 
 ### `diff <OLD> <NEW> [--allowlist <FILE>] [--markdown] [--breaking-only]`
 
