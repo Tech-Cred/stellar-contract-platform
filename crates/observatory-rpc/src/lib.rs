@@ -989,6 +989,11 @@ impl RpcReadCache {
     }
 }
 
+fn decode_health_result(result: Value) -> Result<HealthResult> {
+    serde_json::from_value(result)
+        .map_err(|error| ObservatoryError::decode(format!("invalid getHealth response: {error}")))
+}
+
 /// A typed RPC client over a [`Transport`].
 #[derive(Debug, Clone)]
 pub struct RpcClient<T: Transport> {
@@ -1194,9 +1199,20 @@ impl<T: Transport> RpcClient<T> {
     /// partially-filled health report; no fields are invented.
     pub fn get_health(&self) -> Result<HealthResult> {
         let result = self.call("getHealth", json!({}))?;
-        serde_json::from_value(result).map_err(|error| {
-            ObservatoryError::decode(format!("invalid getHealth response: {error}"))
-        })
+        decode_health_result(result)
+    }
+
+    /// Fetch endpoint health under a bounded [`RetryPolicy`].
+    ///
+    /// Uses the same decoding and validation as [`Self::get_health`]; only
+    /// transient failures are retried.
+    pub fn get_health_with_retry(
+        &self,
+        policy: &RetryPolicy,
+        clock: &dyn Clock,
+    ) -> Result<HealthResult> {
+        let result = self.call_with_retry("getHealth", json!({}), policy, clock)?;
+        decode_health_result(result)
     }
 
     /// Fetch ledger entries for base64-XDR keys.
@@ -2285,7 +2301,19 @@ mod tests {
                     .set(self.remaining_failures.get() - 1);
                 return Err((self.error)());
             }
-            Ok(json!({ "jsonrpc": "2.0", "id": 1, "result": { "sequence": 7 } }))
+            Ok(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "sequence": 7,
+                    "status": "healthy",
+                    "latestLedger": 7,
+                    "latestLedgerCloseTime": "1784671485",
+                    "oldestLedger": 1,
+                    "oldestLedgerCloseTime": "1784065656",
+                    "ledgerRetentionWindow": 120960
+                }
+            }))
         }
     }
 
@@ -2386,6 +2414,20 @@ mod tests {
         .unwrap();
         assert_eq!(result, "ok");
         assert!(clock.sleeps()[0] <= deterministic.delay_for(1));
+    }
+
+    #[test]
+    fn get_health_with_retry_retries_transient_failures_and_decodes() {
+        let transport = FlakyTransport::new(1, transport_failure);
+        let client = RpcClient::new(Endpoint::parse("https://example.org").unwrap(), &transport);
+        let policy =
+            RetryPolicy::new(3, Duration::from_millis(10), Duration::from_millis(15)).unwrap();
+        let clock = RecordingClock::new();
+        let health = client.get_health_with_retry(&policy, &clock).unwrap();
+        assert_eq!(health.status, "healthy");
+        assert_eq!(health.latest_ledger, 7);
+        assert_eq!(transport.calls(), 2);
+        assert_eq!(clock.sleeps(), vec![Duration::from_millis(10)]);
     }
 
     #[test]

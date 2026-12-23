@@ -18,6 +18,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   change kind instead of the full change list, in text or as the `diff.stat`
   JSON report (`InterfaceDiff::stat()`). Combining `--stat` with `--markdown`
   in human mode is rejected. See `docs/cli.md` (#209).
+- RPC: `rpc health` probes the configured RPC endpoint with a bounded,
+  retry-aware `getHealth` request and reports reachability, latency, endpoint
+  address class, and the health result in text or as the `rpc.health` JSON
+  report. It honors config/profile endpoints and timeouts, applies SSRF
+  validation, supports an offline `--rpc-fixture` mock, and documents distinct
+  exit codes for invalid/SSRF, unreachable/timed-out, and decode failures. See
+  `docs/cli.md` (#229).
 - Deployment: `deployment manifest` compares multiple named contracts in one
   deterministic report, with a versioned, strictly validated manifest, an
   overall summary, per-contract verdicts, and isolated per-entry errors. See

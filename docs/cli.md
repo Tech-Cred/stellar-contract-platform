@@ -157,6 +157,29 @@ Mismatches produce a warning in text and JSON output but exit successfully
 configuration errors remain failures (exit `2`). Use `--rpc-fixture` to run
 offline; live requests require a build with `--features live`.
 
+### `rpc health [--rpc-fixture <FILE>] [--rpc-url <URL>] [--network <NET>]`
+
+Probes the configured RPC endpoint with a bounded `getHealth` request and
+reports reachability, latency in milliseconds, the endpoint address class, and
+the decoded health result. Text output is a concise key/value list; `--json`
+emits the `rpc.health` report envelope. `--rpc-url` wins over the selected
+profile/config `rpc.endpoint`, then the resolved network default is used.
+
+With `--features live`, the probe uses the existing live transport with the
+configured connect/read timeouts (`rpc.connect_timeout_secs` /
+`rpc.read_timeout_secs`), SSRF validation, and the bounded retry policy; no raw
+HTTP is used. Without the `live` feature, omitting `--rpc-fixture` fails with a
+usage error (exit `2`) explaining how to enable live RPC. `--rpc-fixture <FILE>`
+runs against a deterministic mock `getHealth` response offline and reports
+`endpoint_class` as `mock`.
+
+Exit codes: `0` the endpoint returned a valid health result; `2` invalid input,
+unknown profile, malformed endpoint or SSRF-rejected endpoint, or live
+transport disabled at build time; `3` unreachable or timed-out endpoints,
+transport/HTTP errors, and JSON-RPC errors (the message distinguishes
+connection failures from timeouts); `4` a malformed or incomplete `getHealth`
+response.
+
 ### `diff <OLD> <NEW> [--allowlist <FILE>] [--markdown] [--breaking-only] [--stat]`
 
 Diff two contract interfaces. `--allowlist` takes a versioned allowlist file
