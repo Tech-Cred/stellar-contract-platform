@@ -69,6 +69,11 @@ The summary header still shows the full diff counts. In Markdown mode only the
 breaking entries, so CI can gate on breaking changes without losing the full
 counts.
 
+The positional inputs may be WASM artifacts or canonical interface JSON files.
+Files with a `.json` extension are validated against the `ContractInterface`
+schema before diffing, so stored interfaces can be compared with a WASM artifact
+or with each other. Malformed and oversized JSON inputs are rejected.
+
 ## Machine summary
 
 JSON output carries a `summary` object suitable for CI gates:

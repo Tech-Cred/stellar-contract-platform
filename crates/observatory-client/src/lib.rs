@@ -299,8 +299,6 @@ pub enum ApiErrorCode {
     CorsOriginDenied,
     /// An idempotency key was reused for a different request.
     IdempotencyConflict,
-    /// The API key has expired.
-    KeyExpired,
     /// Server-side failure.
     Internal,
     /// Engine: invalid input.

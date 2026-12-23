@@ -26,6 +26,16 @@ the SHA-256 identifier.
 
 ## Artifact fingerprint
 
+`fingerprint --ignore-custom-section NAME` may be repeated for at most 64
+distinct, nonempty raw UTF-8 section names, each at most 256 bytes. All occurrences
+of matching custom sections are excluded. This uses a separate digest framing:
+SHA-256 over `observatory:artifact:sections:v1` followed by a NUL byte, the
+eight-byte core WASM header, then each included section in module order as its
+one-byte ID, eight-byte little-endian payload length, and raw payload. The
+section's original LEB128 size prefix is not included. The interface digest is
+computed from the original module and is unaffected by this flag. Without this
+flag the existing whole-file SHA-256 is retained.
+
 `fingerprint <wasm>` prints the SHA-256 of the artifact bytes. This is the same
 value used by `verify artifact`.
 

@@ -1434,6 +1434,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "hex",
+ "jsonschema",
  "observatory-api",
  "observatory-audit",
  "observatory-compat",

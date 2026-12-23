@@ -659,6 +659,69 @@ pub fn contract_spec_fingerprint(bytes: &[u8]) -> Result<Option<ContractSpecFing
     }))
 }
 
+/// Compute an artifact fingerprint while excluding named custom sections.
+///
+/// The framing uses a domain tag, the module header, and each retained section's
+/// ID, little-endian 64-bit payload length, and payload in module order.
+/// Original LEB128 length prefixes are omitted; the input is never mutated.
+pub fn artifact_fingerprint_ignoring_custom_sections(
+    bytes: &[u8],
+    ignored: &[String],
+) -> Result<String> {
+    if ignored.len() > 64 {
+        return Err(ObservatoryError::invalid(
+            "at most 64 custom sections may be ignored",
+        ));
+    }
+    let mut ignored_names = std::collections::BTreeSet::new();
+    for name in ignored {
+        if name.is_empty() || name.len() > 256 || !ignored_names.insert(name.as_str()) {
+            return Err(ObservatoryError::invalid(format!(
+                "invalid or duplicate custom section name `{name}`"
+            )));
+        }
+    }
+    if ignored.is_empty() {
+        return Ok(artifact_fingerprint(bytes));
+    }
+    if bytes.len() > MAX_WASM_BYTES || !bytes.starts_with(b"\0asm\x01\0\0\0") {
+        return Err(ObservatoryError::invalid(
+            "expected a bounded core WASM module",
+        ));
+    }
+    for payload in Parser::new(0).parse_all(bytes) {
+        payload.map_err(|error| ObservatoryError::wasm(error.to_string()))?;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"observatory:artifact:sections:v1\0");
+    hasher.update(&bytes[..8]);
+    let mut reader = wasmparser::BinaryReader::new(&bytes[8..], 8);
+    while !reader.eof() {
+        let id = reader
+            .read_u8()
+            .map_err(|e| ObservatoryError::wasm(e.to_string()))?;
+        let length = reader
+            .read_var_u32()
+            .map_err(|e| ObservatoryError::wasm(e.to_string()))? as usize;
+        let payload = reader
+            .read_bytes(length)
+            .map_err(|e| ObservatoryError::wasm(e.to_string()))?;
+        if id == 0 {
+            let mut custom = wasmparser::BinaryReader::new(payload, 0);
+            let name = custom
+                .read_string()
+                .map_err(|e| ObservatoryError::wasm(e.to_string()))?;
+            if ignored_names.contains(name) {
+                continue;
+            }
+        }
+        hasher.update([id]);
+        hasher.update((payload.len() as u64).to_le_bytes());
+        hasher.update(payload);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
 /// Compute the artifact fingerprint by streaming the file in bounded chunks.
 ///
 /// Unlike [`artifact_fingerprint`], this never holds the whole artifact in
@@ -1090,6 +1153,24 @@ mod tests {
         assert_eq!(FingerprintAlgorithm::Sha256.as_str(), "sha256");
         assert_eq!(FingerprintAlgorithm::Sha256.to_string(), "sha256");
         assert_eq!(FINGERPRINT_VERSION, 1);
+    }
+
+    #[test]
+    fn ignored_sections_do_not_affect_digest_even_when_sizes_change() {
+        let a = module_with_custom_section("metadata", &[1]);
+        let b = module_with_custom_section("metadata", &[2; 200]);
+        let ignored = vec!["metadata".to_string()];
+        assert_eq!(
+            artifact_fingerprint_ignoring_custom_sections(&a, &ignored).unwrap(),
+            artifact_fingerprint_ignoring_custom_sections(&b, &ignored).unwrap()
+        );
+        assert_ne!(artifact_fingerprint(&a), artifact_fingerprint(&b));
+        assert_eq!(
+            artifact_fingerprint_ignoring_custom_sections(&a, &[]).unwrap(),
+            artifact_fingerprint(&a)
+        );
+        assert!(artifact_fingerprint_ignoring_custom_sections(&a, &[String::new()]).is_err());
+        assert!(artifact_fingerprint_ignoring_custom_sections(&a, &vec!["x".into(); 65]).is_err());
     }
 
     #[test]
