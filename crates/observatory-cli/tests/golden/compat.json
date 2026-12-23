@@ -4,6 +4,7 @@
       "changes": [
         {
           "detail": "function `b` was removed",
+          "fingerprint": "87008ac7eef8d3ed34d3d817b601cb43286ecac1bc57130b31e662f887844385",
           "kind": "function_removed",
           "new": null,
           "old": "b() -> ()",

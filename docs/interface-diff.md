@@ -138,8 +138,15 @@ non-empty `reason` are required. `expires` is an inclusive `YYYY-MM-DD` date.
 }
 ```
 
-The fingerprint is a SHA-256 over the change kind, path, detail, and old/new
-renderings. `kind` uses the same snake_case names as the change kinds above.
+Each change carries a stable `fingerprint`: a lowercase hex SHA-256 digest of
+an explicit, length-prefixed encoding of the change kind, the entity kind and
+canonical path (the `path` split at its first `::`), and the old/new renderings
+as distinct present-or-absent values. Display-only text (`detail`) and severity
+are excluded, so rephrasing a human summary does not change a change's identity
+while changing its kind, entity kind, path, or semantic values does. The
+fingerprint is included on every entry in JSON `changes` and
+`acknowledged_changes`, and is independent of the overall interface
+fingerprint. `kind` uses the same snake_case names as the change kinds above.
 JSON reports include `summary.acknowledged` and `acknowledged_changes`; human
 output prints an `acknowledged:` count and marks those lines with `=`, and
 Markdown adds an `## Acknowledged` section.

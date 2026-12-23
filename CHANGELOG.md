@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Diff: every `Change` exposes a deterministic SHA-256 `fingerprint` over its
+  kind, entity kind, canonical path, and old/new semantic values (excluding
+  display-only detail and severity), included in JSON `changes` and
+  `acknowledged_changes` without changing the overall interface fingerprint.
+  See `docs/interface-diff.md` (#212).
 - Deployment: `deployment manifest` compares multiple named contracts in one
   deterministic report, with a versioned, strictly validated manifest, an
   overall summary, per-contract verdicts, and isolated per-entry errors. See

@@ -156,24 +156,46 @@ pub struct Change {
     pub old: Option<String>,
     /// New rendering, when applicable.
     pub new: Option<String>,
+    /// Deterministic SHA-256 fingerprint (lowercase hex); see
+    /// [`Change::fingerprint`].
+    #[serde(default)]
+    pub fingerprint: String,
 }
 
 impl Change {
     /// Deterministic SHA-256 fingerprint of this change.
     ///
-    /// Covers the kind, path, detail, and old/new renderings, so changing any
-    /// part of the change produces a different fingerprint.
+    /// The input is an explicit, length-prefixed encoding of only the semantic
+    /// fields: the change kind, the entity kind and canonical path (split at
+    /// the first `::` in [`Change::path`]), and the old/new renderings as
+    /// distinct present-or-absent values. Display-only text such as
+    /// [`Change::detail`] and [`Change::severity`] is excluded, so rephrasing a
+    /// human summary does not change the identity of a change. Changing the
+    /// kind, entity kind, path, or either semantic value produces a different
+    /// fingerprint.
     #[must_use]
     pub fn fingerprint(&self) -> String {
-        let payload = format!(
-            "{}\n{}\n{}\n{}\n{}",
-            self.kind.as_str(),
-            self.path,
-            self.detail,
-            self.old.as_deref().unwrap_or(""),
-            self.new.as_deref().unwrap_or("")
-        );
-        sha256_hex(payload.as_bytes())
+        let (entity_kind, canonical_path) = match self.path.split_once("::") {
+            Some((entity_kind, path)) => (entity_kind, path),
+            None => ("", self.path.as_str()),
+        };
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"observatory-change-fingerprint-v1\n");
+        for field in [self.kind.as_str(), entity_kind, canonical_path] {
+            payload.extend_from_slice(&(field.len() as u64).to_be_bytes());
+            payload.extend_from_slice(field.as_bytes());
+        }
+        for value in [&self.old, &self.new] {
+            match value {
+                Some(text) => {
+                    payload.push(1);
+                    payload.extend_from_slice(&(text.len() as u64).to_be_bytes());
+                    payload.extend_from_slice(text.as_bytes());
+                }
+                None => payload.push(0),
+            }
+        }
+        sha256_hex(&payload)
     }
 }
 
@@ -515,6 +537,9 @@ pub fn diff(old: &ContractInterface, new: &ContractInterface) -> InterfaceDiff {
             .then_with(|| a.path.cmp(&b.path))
             .then_with(|| a.detail.cmp(&b.detail))
     });
+    for change in &mut changes {
+        change.fingerprint = change.fingerprint();
+    }
 
     let summary = summarize(&changes, 0);
     InterfaceDiff {
@@ -595,6 +620,7 @@ fn diff_functions(old: &ContractInterface, new: &ContractInterface, out: &mut Ve
         }
         if same_signature(function, replacement) {
             out.push(Change {
+                fingerprint: String::new(),
                 kind: ChangeKind::FunctionChanged,
                 severity: Severity::Informational,
                 path: format!("function::{}", function.name),
@@ -604,6 +630,7 @@ fn diff_functions(old: &ContractInterface, new: &ContractInterface, out: &mut Ve
             });
         } else {
             out.push(Change {
+                fingerprint: String::new(),
                 kind: ChangeKind::FunctionChanged,
                 severity: Severity::Breaking,
                 path: format!("function::{}", function.name),
@@ -655,6 +682,7 @@ fn diff_functions(old: &ContractInterface, new: &ContractInterface, out: &mut Ve
 
     for (old_function, new_function) in &renamed {
         out.push(Change {
+            fingerprint: String::new(),
             kind: ChangeKind::FunctionRenamed,
             severity: Severity::Breaking,
             path: format!("function::{}", old_function.name),
@@ -671,6 +699,7 @@ fn diff_functions(old: &ContractInterface, new: &ContractInterface, out: &mut Ve
             continue;
         }
         out.push(Change {
+            fingerprint: String::new(),
             kind: ChangeKind::FunctionRemoved,
             severity: Severity::Breaking,
             path: format!("function::{}", function.name),
@@ -684,6 +713,7 @@ fn diff_functions(old: &ContractInterface, new: &ContractInterface, out: &mut Ve
             continue;
         }
         out.push(Change {
+            fingerprint: String::new(),
             kind: ChangeKind::FunctionAdded,
             severity: Severity::NonBreaking,
             path: format!("function::{}", function.name),
@@ -749,6 +779,7 @@ fn diff_types(old: &ContractInterface, new: &ContractInterface, out: &mut Vec<Ch
                         }
                     };
                 out.push(Change {
+                    fingerprint: String::new(),
                     kind,
                     severity: Severity::Breaking,
                     path: format!("type::{name}"),
@@ -758,6 +789,7 @@ fn diff_types(old: &ContractInterface, new: &ContractInterface, out: &mut Vec<Ch
                 });
             } else if old_entry.docs != new_entry.docs {
                 out.push(Change {
+                    fingerprint: String::new(),
                     kind: ChangeKind::TypeChanged,
                     severity: Severity::Informational,
                     path: format!("type::{name}"),
@@ -804,6 +836,7 @@ fn diff_types(old: &ContractInterface, new: &ContractInterface, out: &mut Vec<Ch
 
     for (old_name, old_entry, new_name, new_entry) in &renamed {
         out.push(Change {
+            fingerprint: String::new(),
             kind: ChangeKind::TypeRenamed,
             severity: Severity::Breaking,
             path: format!("type::{old_name}"),
@@ -819,6 +852,7 @@ fn diff_types(old: &ContractInterface, new: &ContractInterface, out: &mut Vec<Ch
             continue;
         }
         out.push(Change {
+            fingerprint: String::new(),
             kind: ChangeKind::TypeRemoved,
             severity: Severity::Breaking,
             path: format!("type::{name}"),
@@ -832,6 +866,7 @@ fn diff_types(old: &ContractInterface, new: &ContractInterface, out: &mut Vec<Ch
             continue;
         }
         out.push(Change {
+            fingerprint: String::new(),
             kind: ChangeKind::TypeAdded,
             severity: Severity::NonBreaking,
             path: format!("type::{name}"),
@@ -852,6 +887,7 @@ fn diff_events(old: &ContractInterface, new: &ContractInterface, out: &mut Vec<C
             if event != replacement {
                 if event_without_doc(event) == event_without_doc(replacement) {
                     out.push(Change {
+                        fingerprint: String::new(),
                         kind: ChangeKind::EventChanged,
                         severity: Severity::Informational,
                         path: format!("event::{}", event.name),
@@ -861,6 +897,7 @@ fn diff_events(old: &ContractInterface, new: &ContractInterface, out: &mut Vec<C
                     });
                 } else {
                     out.push(Change {
+                        fingerprint: String::new(),
                         kind: ChangeKind::EventChanged,
                         severity: Severity::Breaking,
                         path: format!("event::{}", event.name),
@@ -922,6 +959,7 @@ fn diff_events(old: &ContractInterface, new: &ContractInterface, out: &mut Vec<C
 
     for (old_event, new_event) in &renamed {
         out.push(Change {
+            fingerprint: String::new(),
             kind: ChangeKind::EventRenamed,
             severity: Severity::Breaking,
             path: format!("event::{}", old_event.name),
@@ -938,6 +976,7 @@ fn diff_events(old: &ContractInterface, new: &ContractInterface, out: &mut Vec<C
             continue;
         }
         out.push(Change {
+            fingerprint: String::new(),
             kind: ChangeKind::EventRemoved,
             severity: Severity::Breaking,
             path: format!("event::{}", event.name),
@@ -951,6 +990,7 @@ fn diff_events(old: &ContractInterface, new: &ContractInterface, out: &mut Vec<C
             continue;
         }
         out.push(Change {
+            fingerprint: String::new(),
             kind: ChangeKind::EventAdded,
             severity: Severity::NonBreaking,
             path: format!("event::{}", event.name),
@@ -2391,5 +2431,135 @@ mod tests {
         assert!(no_reason.validate("2026-06-01").is_err());
 
         assert!(parse("{").is_err());
+    }
+
+    fn sample_change() -> Change {
+        Change {
+            kind: ChangeKind::FunctionChanged,
+            severity: Severity::Breaking,
+            path: "function::transfer".to_string(),
+            detail: "parameter 1 changed".to_string(),
+            old: Some("transfer(a: u32) -> ()".to_string()),
+            new: Some("transfer(a: u64) -> ()".to_string()),
+            fingerprint: String::new(),
+        }
+    }
+
+    #[test]
+    fn change_fingerprint_is_deterministic_hex_and_ignores_detail() {
+        let change = sample_change();
+        let fingerprint = change.fingerprint();
+        assert_eq!(fingerprint.len(), 64);
+        assert!(fingerprint.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(change.fingerprint(), fingerprint);
+        assert_eq!(change.clone().fingerprint(), fingerprint);
+
+        let mut reworded = change.clone();
+        reworded.detail = "a completely different human summary".to_string();
+        reworded.severity = Severity::Informational;
+        assert_eq!(reworded.fingerprint(), fingerprint);
+    }
+
+    #[test]
+    fn change_fingerprint_differs_for_each_semantic_field() {
+        let base = sample_change();
+        let fingerprint = base.fingerprint();
+
+        let mut other_path = base.clone();
+        other_path.path = "function::approve".to_string();
+        assert_ne!(other_path.fingerprint(), fingerprint);
+
+        let mut other_kind = base.clone();
+        other_kind.kind = ChangeKind::FunctionAdded;
+        assert_ne!(other_kind.fingerprint(), fingerprint);
+
+        let mut other_entity = base.clone();
+        other_entity.path = "type::transfer".to_string();
+        assert_ne!(other_entity.fingerprint(), fingerprint);
+
+        let mut no_old = base.clone();
+        no_old.old = None;
+        assert_ne!(no_old.fingerprint(), fingerprint);
+
+        let mut other_new = base.clone();
+        other_new.new = Some("transfer(a: i128) -> ()".to_string());
+        assert_ne!(other_new.fingerprint(), fingerprint);
+
+        let mut empty_old = base.clone();
+        empty_old.old = Some(String::new());
+        assert_ne!(empty_old.fingerprint(), fingerprint);
+    }
+
+    #[test]
+    fn diff_populates_fingerprints_and_serializes_them() {
+        let old = interface(vec![
+            spec_function("keep", &[], None),
+            spec_function("gone", &[], None),
+        ]);
+        let new = interface(vec![
+            spec_function("keep", &[], None),
+            spec_function(
+                "added",
+                &[("value", ScSpecTypeDef::U32)],
+                Some(ScSpecTypeDef::Bool),
+            ),
+        ]);
+        let result = diff(&old, &new);
+        assert_eq!(result.changes.len(), 2);
+        for change in &result.changes {
+            assert_eq!(change.fingerprint, change.fingerprint());
+            assert_eq!(change.fingerprint.len(), 64);
+        }
+        let value = serde_json::to_value(&result).expect("serialize diff");
+        for (index, change) in result.changes.iter().enumerate() {
+            assert_eq!(value["changes"][index]["fingerprint"], change.fingerprint());
+        }
+    }
+
+    #[test]
+    fn change_fingerprints_are_stable_across_permuted_inputs() {
+        let old_entries = vec![
+            spec_function("alpha", &[], None),
+            spec_function("beta", &[("x", ScSpecTypeDef::U32)], None),
+            spec_struct("Record", &[("value", ScSpecTypeDef::U32)]),
+            spec_event("moved", &[], &[]),
+        ];
+        let new_entries = vec![
+            spec_function("alpha", &[], None),
+            spec_function("beta", &[("x", ScSpecTypeDef::U64)], None),
+            spec_struct("Record", &[("value", ScSpecTypeDef::U64)]),
+            spec_function("gamma", &[], None),
+        ];
+
+        let first = diff(
+            &interface(old_entries.clone()),
+            &interface(new_entries.clone()),
+        );
+        let mut reversed_old = old_entries;
+        reversed_old.reverse();
+        let mut reversed_new = new_entries.clone();
+        reversed_new.reverse();
+        let second = diff(&interface(reversed_old), &interface(reversed_new));
+        let third = diff(&interface(old_entries_again()), &interface(new_entries));
+
+        let keyed = |result: &InterfaceDiff| {
+            result
+                .changes
+                .iter()
+                .map(|change| (change.path.clone(), change.kind, change.fingerprint.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keyed(&first), keyed(&second));
+        assert_eq!(keyed(&first), keyed(&third));
+        assert!(first.changes.len() >= 4, "{:?}", first.changes);
+    }
+
+    fn old_entries_again() -> Vec<ScSpecEntry> {
+        vec![
+            spec_struct("Record", &[("value", ScSpecTypeDef::U32)]),
+            spec_event("moved", &[], &[]),
+            spec_function("beta", &[("x", ScSpecTypeDef::U32)], None),
+            spec_function("alpha", &[], None),
+        ]
     }
 }

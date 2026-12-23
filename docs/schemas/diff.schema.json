@@ -15,10 +15,43 @@
       "additionalProperties": false,
       "required": ["changes", "summary"],
       "properties": {
-        "changes": { "type": "array", "items": { "type": "object" } },
+        "changes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "severity", "path", "detail", "old", "new", "fingerprint"],
+            "properties": {
+              "kind": { "type": "string" },
+              "severity": { "enum": ["breaking", "non_breaking", "informational"] },
+              "path": { "type": "string" },
+              "detail": { "type": "string" },
+              "old": { "type": ["string", "null"] },
+              "new": { "type": ["string", "null"] },
+              "fingerprint": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$",
+                "description": "Stable SHA-256 over change kind, entity kind, canonical path, and old/new semantic values; excludes detail and severity."
+              }
+            }
+          }
+        },
         "acknowledged_changes": {
           "type": "array",
-          "items": { "type": "object" },
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "severity", "path", "detail", "old", "new", "fingerprint"],
+            "properties": {
+              "kind": { "type": "string" },
+              "severity": { "enum": ["breaking", "non_breaking", "informational"] },
+              "path": { "type": "string" },
+              "detail": { "type": "string" },
+              "old": { "type": ["string", "null"] },
+              "new": { "type": ["string", "null"] },
+              "fingerprint": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+            }
+          },
           "description": "Changes acknowledged by --allowlist and excluded from changes and summary counts."
         },
         "summary": {
