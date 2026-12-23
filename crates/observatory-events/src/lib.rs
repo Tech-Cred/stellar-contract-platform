@@ -263,6 +263,41 @@ pub fn parse_events_str(input: &str) -> Result<Vec<EventRecord>> {
     match serde_json::from_str(input) {
         Ok(value) => parse_events(&value),
         Err(json_error) => {
+            // Accept newline-delimited event objects and retain the offending
+            // record's 1-based line number. This path is deliberately tried
+            // only after normal JSON parsing, so pretty-printed documents keep
+            // their normal JSON error semantics.
+            let lines = input
+                .lines()
+                .enumerate()
+                .filter(|(_, line)| !line.trim().is_empty());
+            let mut parsed = Vec::new();
+            let mut saw_multiple = false;
+            for (line_number, line) in lines {
+                saw_multiple = saw_multiple || !parsed.is_empty();
+                let value = match serde_json::from_str::<Value>(line) {
+                    Ok(value) => value,
+                    Err(error) if !parsed.is_empty() => {
+                        return Err(ObservatoryError::decode(format!(
+                            "event fixture line {}: invalid JSON: {error}",
+                            line_number + 1
+                        )));
+                    }
+                    Err(_) => break,
+                };
+                match parse_event(&value) {
+                    Ok(event) => parsed.push(event),
+                    Err(error) => {
+                        return Err(ObservatoryError::decode(format!(
+                            "event fixture line {}: {error}",
+                            line_number + 1
+                        )));
+                    }
+                }
+            }
+            if saw_multiple && !parsed.is_empty() {
+                return Ok(parsed);
+            }
             let trimmed = input.trim();
             // A bare base64 `ContractEvent` is not JSON. Try it only when the
             // input does not look like a JSON document, so malformed fixtures
