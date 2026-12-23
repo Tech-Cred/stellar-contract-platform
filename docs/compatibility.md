@@ -1,5 +1,35 @@
 # Compatibility
 
+## Explicit temporary waivers
+
+`compat matrix OLD NEW --format json` compares strict and lenient policies.
+Rows contain each change kind present, its count, and each policy's blocking
+verdict. Rows use stable change-kind order; documentation-only changes never
+block. Text mode prints a tab-separated table. Exit code 6 follows the overall
+strict verdict; compatible and unknown verdicts exit 0.
+
+`compat OLD NEW --waiver-file waivers.json` accepts a versioned JSON document:
+
+```json
+{
+  "version": 1,
+  "waivers": [
+    {
+      "kind": "function_removed",
+      "path": "function::remove",
+      "reason": "Approved migration to the replacement entry point",
+      "expires": "2026-12-23"
+    }
+  ]
+}
+```
+
+The kind and entity path match exactly. Reasons are mandatory and expiry dates
+must be real calendar dates. The last day is inclusive in UTC. Expired entries
+fail validation, including entries that do not match the current diff. Reports
+retain every underlying change and list matched and unmatched waiver entries.
+With no waiver file, the original assessment and output are preserved.
+
 `compat` applies an explicit policy to the interface diff and returns a verdict
 with reasons. It is intentionally not a boolean.
 

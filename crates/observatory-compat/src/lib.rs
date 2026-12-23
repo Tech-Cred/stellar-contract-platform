@@ -375,6 +375,9 @@ pub struct CompatibilityReason {
 /// The result of assessing compatibility.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompatibilityAssessment {
+    /// Explicit waiver entries and whether they matched a blocking change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waivers: Vec<WaiverOutcome>,
     /// Overall verdict.
     pub status: CompatibilityStatus,
     /// The active policy.
@@ -389,6 +392,116 @@ pub struct CompatibilityAssessment {
     pub reasons: Vec<CompatibilityReason>,
     /// The underlying diff.
     pub diff: InterfaceDiff,
+}
+
+/// An auditable result for one explicitly supplied waiver.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaiverOutcome {
+    /// Original waiver, including reason and expiry.
+    pub waiver: CompatibilityWaiver,
+    /// Whether a blocking change matched this entry.
+    pub matched: bool,
+}
+
+/// A temporary, explicit waiver for one compatibility change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompatibilityWaiver {
+    /// Exact change kind to acknowledge.
+    pub kind: ChangeKind,
+    /// Exact canonical entity path.
+    pub path: String,
+    /// Required explanation of the accepted breaking change.
+    pub reason: String,
+    /// Inclusive last day in UTC, in YYYY-MM-DD form.
+    pub expires: String,
+}
+
+/// Versioned compatibility waiver document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompatibilityWaiverFile {
+    /// Supported document version (1).
+    pub version: u32,
+    /// Explicit waivers, in document order.
+    pub waivers: Vec<CompatibilityWaiver>,
+}
+
+impl CompatibilityWaiverFile {
+    /// Validate required fields and ISO date syntax.
+    pub fn validate(&self) -> Result<()> {
+        if self.version != 1 {
+            return Err(ObservatoryError::invalid(
+                "unsupported compatibility waiver version",
+            ));
+        }
+        let mut keys = std::collections::BTreeSet::new();
+        for waiver in &self.waivers {
+            if !keys.insert((waiver.kind, &waiver.path)) {
+                return Err(ObservatoryError::invalid(format!(
+                    "duplicate waiver for {} at `{}`",
+                    waiver.kind.as_str(),
+                    waiver.path
+                )));
+            }
+            if waiver.path.trim().is_empty() || waiver.reason.trim().is_empty() {
+                return Err(ObservatoryError::invalid(
+                    "compatibility waivers require non-empty path and reason",
+                ));
+            }
+            if waiver.expires.len() != 10
+                || !waiver.expires.is_char_boundary(4)
+                || waiver.expires.as_bytes()[4] != b'-'
+                || waiver.expires.as_bytes()[7] != b'-'
+                || !waiver
+                    .expires
+                    .bytes()
+                    .enumerate()
+                    .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit())
+            {
+                return Err(ObservatoryError::invalid(format!(
+                    "invalid compatibility waiver expiry `{}`; expected YYYY-MM-DD",
+                    waiver.expires
+                )));
+            }
+            validate_waiver_date(&waiver.expires)?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_waiver_date(value: &str) -> Result<()> {
+    let invalid = || {
+        ObservatoryError::invalid(format!(
+            "invalid waiver date `{value}`; expected YYYY-MM-DD"
+        ))
+    };
+    let bytes = value.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+    {
+        return Err(invalid());
+    }
+    let year: u32 = value[..4].parse().map_err(|_| invalid())?;
+    let month: u32 = value[5..7].parse().map_err(|_| invalid())?;
+    let day: u32 = value[8..].parse().map_err(|_| invalid())?;
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let max = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return Err(invalid()),
+    };
+    if !(1..=max).contains(&day) {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 impl CompatibilityAssessment {
@@ -417,6 +530,7 @@ pub fn assess(
 
     if old.is_empty() {
         return CompatibilityAssessment {
+            waivers: Vec::new(),
             status: CompatibilityStatus::Unknown,
             policy,
             policy_source: None,
@@ -453,6 +567,7 @@ pub fn assess(
     };
 
     CompatibilityAssessment {
+        waivers: Vec::new(),
         status,
         policy,
         policy_source: None,
@@ -461,9 +576,160 @@ pub fn assess(
     }
 }
 
+/// Assess compatibility with explicitly supplied, time-limited waivers.
+pub fn assess_with_waivers(
+    old: &ContractInterface,
+    new: &ContractInterface,
+    policy: CompatibilityPolicy,
+    waivers: &CompatibilityWaiverFile,
+    today: &str,
+) -> Result<CompatibilityAssessment> {
+    waivers.validate()?;
+    validate_waiver_date(today)?;
+    for (index, waiver) in waivers.waivers.iter().enumerate() {
+        if waiver.expires.as_str() < today {
+            return Err(ObservatoryError::invalid(format!(
+                "waiver entry {index} for `{}` expired on {}",
+                waiver.path, waiver.expires
+            )));
+        }
+    }
+    let mut assessment = assess(old, new, policy);
+    let mut matched = std::collections::BTreeSet::new();
+    for reason in &mut assessment.reasons {
+        if let Some((index, waiver)) = waivers.waivers.iter().enumerate().find(|(_, waiver)| {
+            reason.breaking
+                && assessment.diff.changes.iter().any(|change| {
+                    change.kind == waiver.kind
+                        && change.path == reason.path
+                        && change.detail == reason.message
+                })
+                && waiver.path == reason.path
+                && waiver.expires.as_str() >= today
+        }) {
+            matched.insert(index);
+            reason.breaking = false;
+            reason.message = format!("{} (waived: {})", reason.message, waiver.reason);
+        }
+    }
+    assessment.waivers = waivers
+        .waivers
+        .iter()
+        .enumerate()
+        .map(|(index, waiver)| WaiverOutcome {
+            waiver: waiver.clone(),
+            matched: matched.contains(&index),
+        })
+        .collect();
+    if assessment.status != CompatibilityStatus::Unknown {
+        assessment.status = if assessment.reasons.iter().any(|reason| reason.breaking) {
+            CompatibilityStatus::Incompatible
+        } else {
+            CompatibilityStatus::Compatible
+        };
+    }
+    Ok(assessment)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn malformed_waiver_documents_are_rejected_and_unknown_stays_unknown() {
+        assert!(serde_json::from_str::<CompatibilityWaiverFile>(
+            r#"{"version":1,"waivers":[{"kind":"function_removed","path":"function::x"}]}"#
+        )
+        .is_err());
+        let mut file = CompatibilityWaiverFile {
+            version: 2,
+            waivers: Vec::new(),
+        };
+        assert!(file.validate().is_err());
+        file.version = 1;
+        let empty = interface(Vec::new());
+        let result = assess_with_waivers(
+            &empty,
+            &empty,
+            CompatibilityPolicy::strict(),
+            &file,
+            "2026-12-22",
+        )
+        .unwrap();
+        assert_eq!(result.status, CompatibilityStatus::Unknown);
+        let entry = CompatibilityWaiver {
+            kind: ChangeKind::FunctionRemoved,
+            path: "function::x".into(),
+            reason: "accepted migration".into(),
+            expires: "2026-12-23".into(),
+        };
+        file.waivers = vec![entry.clone(), entry];
+        assert!(file.validate().is_err());
+        file.waivers.pop();
+        file.waivers[0].reason = " ".into();
+        assert!(file.validate().is_err());
+    }
+    #[test]
+    fn waiver_dates_validate_calendar_boundaries() {
+        for date in [
+            "2026-02-29",
+            "2026-13-01",
+            "2026-00-01",
+            "2026-04-31",
+            "invalid",
+        ] {
+            assert!(validate_waiver_date(date).is_err(), "{date}");
+        }
+        assert!(validate_waiver_date("2028-02-29").is_ok());
+    }
+
+    #[test]
+    fn explicit_waivers_preserve_changes_and_expire_after_last_day() {
+        let old = interface(vec![
+            spec_function("keep", &[], None),
+            spec_function("remove", &[], None),
+        ]);
+        let new = interface(vec![spec_function("keep", &[], None)]);
+        let file = CompatibilityWaiverFile {
+            version: 1,
+            waivers: vec![CompatibilityWaiver {
+                kind: ChangeKind::FunctionRemoved,
+                path: "function::remove".into(),
+                reason: "approved migration".into(),
+                expires: "2026-12-23".into(),
+            }],
+        };
+        let result = assess_with_waivers(
+            &old,
+            &new,
+            CompatibilityPolicy::strict(),
+            &file,
+            "2026-12-23",
+        )
+        .unwrap();
+        assert_eq!(result.status, CompatibilityStatus::Compatible);
+        assert!(result.waivers[0].matched);
+        assert_eq!(result.diff.changes.len(), 1);
+        assert!(assess_with_waivers(
+            &old,
+            &new,
+            CompatibilityPolicy::strict(),
+            &file,
+            "2026-12-24"
+        )
+        .is_err());
+        let mut unmatched = file.clone();
+        unmatched.waivers[0].path = "function::other".into();
+        let result = assess_with_waivers(
+            &old,
+            &new,
+            CompatibilityPolicy::strict(),
+            &unmatched,
+            "2026-12-23",
+        )
+        .unwrap();
+        assert_eq!(result.status, CompatibilityStatus::Incompatible);
+        assert!(!result.waivers[0].matched);
+    }
     use observatory_spec::normalize;
     use observatory_testutil::spec::{
         spec_enum, spec_error_enum, spec_event, spec_event_with_doc, spec_function, spec_struct,

@@ -1923,6 +1923,7 @@ mod tests {
     fn sample_batch() -> BatchVerification {
         let result =
             |status: VerificationStatus, contract: &str, detail: &str| VerificationResult {
+                artifact: None,
                 status,
                 contract_id: contract.to_string(),
                 network: "testnet".to_string(),
@@ -2000,6 +2001,7 @@ mod tests {
         let result = VerificationResult {
             status: VerificationStatus::Mismatch,
             contract_id: "Clong".to_string(),
+            artifact: None,
             network: "testnet".to_string(),
             local_wasm_hash: "aa".repeat(32),
             deployed_wasm_hash: None,
