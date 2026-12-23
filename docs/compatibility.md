@@ -50,6 +50,7 @@ with reasons. It is intentionally not a boolean.
 | Removing a type | incompatible | note | incompatible |
 | Renaming a type (identical shape) | incompatible | note | incompatible |
 | Changing a type definition | incompatible | note | incompatible |
+| Adding a field to a struct | incompatible | note | incompatible |
 | Adding a case to an enum or error enum | incompatible | note | compatible |
 | Changing an enum case discriminant value | incompatible | incompatible | incompatible |
 | Adding a case to a union | incompatible | note | compatible |

@@ -231,6 +231,10 @@
                 "union_case_added": {
                   "type": "integer",
                   "minimum": 1
+                },
+                "struct_field_added": {
+                  "type": "integer",
+                  "minimum": 1
                 }
               }
             }
