@@ -19,6 +19,7 @@
 //! | Type renamed (identical shape) | breaking |
 //! | Type definition changed | breaking |
 //! | Enum case added | breaking |
+//! | Union case added | breaking |
 //! | Type documentation only | informational |
 //! | Event added | non-breaking |
 //! | Event removed | breaking |
@@ -70,6 +71,10 @@ pub enum ChangeKind {
     EnumCaseAdded,
     /// One or more existing enum case discriminant values changed.
     EnumCaseValueChanged,
+    /// One or more cases were added to an existing union without changing
+    /// its previous cases. Decoders that handle a closed set of cases may
+    /// reject the new values.
+    UnionCaseAdded,
     /// An event was added.
     EventAdded,
     /// An event was removed.
@@ -83,7 +88,7 @@ pub enum ChangeKind {
 
 impl ChangeKind {
     /// Every change kind, in stable declaration order.
-    pub const ALL: [ChangeKind; 14] = [
+    pub const ALL: [ChangeKind; 15] = [
         ChangeKind::FunctionAdded,
         ChangeKind::FunctionRemoved,
         ChangeKind::FunctionChanged,
@@ -94,6 +99,7 @@ impl ChangeKind {
         ChangeKind::TypeChanged,
         ChangeKind::EnumCaseAdded,
         ChangeKind::EnumCaseValueChanged,
+        ChangeKind::UnionCaseAdded,
         ChangeKind::EventAdded,
         ChangeKind::EventRemoved,
         ChangeKind::EventRenamed,
@@ -114,6 +120,7 @@ impl ChangeKind {
             ChangeKind::TypeChanged => "type_changed",
             ChangeKind::EnumCaseAdded => "enum_case_added",
             ChangeKind::EnumCaseValueChanged => "enum_case_value_changed",
+            ChangeKind::UnionCaseAdded => "union_case_added",
             ChangeKind::EventAdded => "event_added",
             ChangeKind::EventRemoved => "event_removed",
             ChangeKind::EventRenamed => "event_renamed",
@@ -133,10 +140,11 @@ impl ChangeKind {
             ChangeKind::TypeAdded => 7,
             ChangeKind::EnumCaseAdded => 8,
             ChangeKind::EnumCaseValueChanged => 9,
-            ChangeKind::EventRemoved => 10,
-            ChangeKind::EventRenamed => 11,
-            ChangeKind::EventChanged => 12,
-            ChangeKind::EventAdded => 13,
+            ChangeKind::UnionCaseAdded => 10,
+            ChangeKind::EventRemoved => 11,
+            ChangeKind::EventRenamed => 12,
+            ChangeKind::EventChanged => 13,
+            ChangeKind::EventAdded => 14,
         }
     }
 }
@@ -785,18 +793,25 @@ fn diff_types(old: &ContractInterface, new: &ContractInterface, out: &mut Vec<Ch
                                 render_changed_case_values(&changed)
                             ),
                         )
-                    } else {
-                        match enum_case_additions(old_entry, new_entry) {
-                            Some(added) => (
-                                ChangeKind::EnumCaseAdded,
-                                format!(
-                                    "{} `{name}` added {}",
-                                    old_entry.class.label(),
-                                    render_added_cases(&added)
-                                ),
+                    } else if let Some(added) = enum_case_additions(old_entry, new_entry) {
+                        (
+                            ChangeKind::EnumCaseAdded,
+                            format!(
+                                "{} `{name}` added {}",
+                                old_entry.class.label(),
+                                render_added_cases(&added)
                             ),
-                            None => (ChangeKind::TypeChanged, format!("type `{name}` changed")),
-                        }
+                        )
+                    } else if let Some(added) = union_case_additions(old_entry, new_entry) {
+                        (
+                            ChangeKind::UnionCaseAdded,
+                            format!(
+                                "union `{name}` added {}; decoders that handle a closed set of cases may reject new values",
+                                render_added_case_names(&added)
+                            ),
+                        )
+                    } else {
+                        (ChangeKind::TypeChanged, format!("type `{name}` changed"))
                     };
                 out.push(Change {
                     fingerprint: String::new(),
@@ -1071,6 +1086,7 @@ struct TypeEntry {
     docs: String,
     class: TypeClass,
     enum_cases: Vec<(String, u32)>,
+    union_cases: Vec<(String, Vec<SpecType>)>,
 }
 
 fn type_map(interface: &ContractInterface) -> std::collections::BTreeMap<String, TypeEntry> {
@@ -1084,6 +1100,7 @@ fn type_map(interface: &ContractInterface) -> std::collections::BTreeMap<String,
                 docs: struct_docs_key(item),
                 class: TypeClass::Struct,
                 enum_cases: Vec::new(),
+                union_cases: Vec::new(),
             },
         );
     }
@@ -1096,6 +1113,11 @@ fn type_map(interface: &ContractInterface) -> std::collections::BTreeMap<String,
                 docs: union_docs_key(item),
                 class: TypeClass::Union,
                 enum_cases: Vec::new(),
+                union_cases: item
+                    .cases
+                    .iter()
+                    .map(|case| (case.name.clone(), case.types.clone()))
+                    .collect(),
             },
         );
     }
@@ -1108,6 +1130,7 @@ fn type_map(interface: &ContractInterface) -> std::collections::BTreeMap<String,
                 docs: enum_docs_key(&item.doc, &item.cases),
                 class: TypeClass::Enum,
                 enum_cases: enum_case_pairs(&item.cases),
+                union_cases: Vec::new(),
             },
         );
     }
@@ -1120,6 +1143,7 @@ fn type_map(interface: &ContractInterface) -> std::collections::BTreeMap<String,
                 docs: enum_docs_key(&item.doc, &item.cases),
                 class: TypeClass::ErrorEnum,
                 enum_cases: enum_case_pairs(&item.cases),
+                union_cases: Vec::new(),
             },
         );
     }
@@ -1199,6 +1223,45 @@ fn render_changed_case_values(changes: &[(String, u32, u32)]) -> String {
         .map(|(name, old, new)| format!("`{name}` from {old} to {new}"))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Return the cases added to a union, or `None` when the change is not purely
+/// additive to a union (a removal, payload change, reordering, or kind change).
+fn union_case_additions(old: &TypeEntry, new: &TypeEntry) -> Option<Vec<String>> {
+    if old.class != new.class
+        || old.class != TypeClass::Union
+        || new.union_cases.len() <= old.union_cases.len()
+    {
+        return None;
+    }
+    let mut new_iter = new.union_cases.iter();
+    for old_case in &old.union_cases {
+        new_iter.by_ref().find(|candidate| *candidate == old_case)?;
+    }
+    let added = new
+        .union_cases
+        .iter()
+        .filter(|case| !old.union_cases.contains(case))
+        .map(|(name, _)| name.clone())
+        .collect::<Vec<_>>();
+    if added.is_empty() {
+        None
+    } else {
+        Some(added)
+    }
+}
+
+fn render_added_case_names(names: &[String]) -> String {
+    let rendered = names
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if names.len() == 1 {
+        format!("case {rendered}")
+    } else {
+        format!("cases {rendered}")
+    }
 }
 
 fn docs_key(doc: &str, parts: &[String]) -> String {
@@ -2176,7 +2239,7 @@ mod tests {
     }
 
     #[test]
-    fn union_case_addition_is_not_an_enum_case_addition() {
+    fn union_case_addition_is_classified_as_union_case_added() {
         let old = interface(vec![spec_union("Value", &[("None", None)])]);
         let new = interface(vec![spec_union(
             "Value",
@@ -2184,7 +2247,35 @@ mod tests {
         )]);
         let result = diff(&old, &new);
         assert_eq!(result.changes.len(), 1);
-        assert_eq!(result.changes[0].kind, ChangeKind::TypeChanged);
+        let change = &result.changes[0];
+        assert_eq!(change.kind, ChangeKind::UnionCaseAdded);
+        assert_eq!(change.severity, Severity::Breaking);
+        assert_eq!(change.path, "type::Value");
+        assert!(change.detail.contains("`Some`"), "{}", change.detail);
+        assert!(change.old.is_some());
+        assert!(change.new.is_some());
+    }
+
+    #[test]
+    fn non_additive_union_changes_stay_type_changed() {
+        let old = interface(vec![spec_union(
+            "Value",
+            &[("None", None), ("Some", Some(vec![ScSpecTypeDef::U32]))],
+        )]);
+        for cases in [
+            vec![("None", None), ("Some", Some(vec![ScSpecTypeDef::U64]))],
+            vec![("Some", Some(vec![ScSpecTypeDef::U32]))],
+            vec![
+                ("Some", Some(vec![ScSpecTypeDef::U32])),
+                ("None", None),
+                ("Extra", None),
+            ],
+        ] {
+            let new = interface(vec![spec_union("Value", &cases)]);
+            let result = diff(&old, &new);
+            assert_eq!(result.changes.len(), 1);
+            assert_eq!(result.changes[0].kind, ChangeKind::TypeChanged);
+        }
     }
 
     #[test]

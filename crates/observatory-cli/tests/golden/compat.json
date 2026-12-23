@@ -37,7 +37,8 @@
         "type_added": "note",
         "type_changed": "breaking",
         "type_removed": "breaking",
-        "type_renamed": "breaking"
+        "type_renamed": "breaking",
+        "union_case_added": "breaking"
       }
     },
     "policy_source": "default",
