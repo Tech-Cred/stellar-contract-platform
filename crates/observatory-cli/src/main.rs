@@ -240,6 +240,12 @@ enum Command {
         /// (incompatible with --markdown in human mode).
         #[arg(long)]
         stat: bool,
+        /// Exit 6 when the diff reaches this severity threshold. Omit (or use
+        /// `never`) to always exit 0. `warning` gates on non-additive findings
+        /// (informational notices and breaking changes); purely additive
+        /// non-breaking changes never fail.
+        #[arg(long, value_enum, value_name = "THRESHOLD")]
+        fail_on: Option<DiffFailOnArg>,
     },
     /// Assess compatibility of two contract interfaces.
     #[command(subcommand_precedence_over_arg = true)]
@@ -675,6 +681,16 @@ enum DiffInputFormatArg {
     Wasm,
     /// A canonical contract interface JSON document.
     Json,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum DiffFailOnArg {
+    /// Fail only when a breaking change is present.
+    Breaking,
+    /// Fail on non-additive findings: informational notices and breaking changes.
+    Warning,
+    /// Never fail on diff findings.
+    Never,
 }
 
 impl From<DiffInputFormatArg> for InterfaceInputFormat {
@@ -1236,6 +1252,7 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             allowlist,
             breaking_only,
             stat,
+            fail_on,
         } => {
             if *stat && *markdown && format == OutputFormat::Human {
                 return Err(ObservatoryError::invalid(
@@ -1286,7 +1303,21 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             } else {
                 emit(format, cli.compact, "diff", view, || print_diff(view))?;
             }
-            Ok(ObservatoryExit::Success)
+            let gate_reached = match fail_on {
+                None | Some(DiffFailOnArg::Never) => false,
+                Some(DiffFailOnArg::Breaking) => {
+                    result.highest_severity() == Some(Severity::Breaking)
+                }
+                Some(DiffFailOnArg::Warning) => result
+                    .changes
+                    .iter()
+                    .any(|change| change.severity != Severity::NonBreaking),
+            };
+            Ok(if gate_reached {
+                ObservatoryExit::Incompatible
+            } else {
+                ObservatoryExit::Success
+            })
         }
         Command::Compat {
             command,

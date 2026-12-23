@@ -8,7 +8,7 @@ envelopes, and meaningful exit codes.
 | Code | Use |
 | ---- | --- |
 | `0` | pass |
-| `6` | incompatible interface change (`compat`) |
+| `6` | incompatible interface change (`compat`), or `diff --fail-on` threshold reached |
 | `7` | verification mismatch (`verify artifact`) |
 | `8` | verification inconclusive |
 
