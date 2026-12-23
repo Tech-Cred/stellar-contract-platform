@@ -78,7 +78,7 @@ use observatory_deployment::{
     build_manifest_report, ManifestComparisonReport, ManifestEntryOutcome, DEFAULT_LEFT_NETWORK,
     DEFAULT_RIGHT_NETWORK,
 };
-use observatory_diff::{diff, AllowlistFile, Severity};
+use observatory_diff::{diff, AllowlistFile, ChangeKind, Severity};
 use observatory_interface::ContractInterface;
 use observatory_output::{report, ErrorReport};
 use observatory_rpc::{Endpoint, MockTransport, RpcClient, Transport};
@@ -230,18 +230,19 @@ enum Command {
         breaking_only: bool,
     },
     /// Assess compatibility of two contract interfaces.
+    #[command(subcommand_precedence_over_arg = true)]
     Compat {
+        #[command(subcommand)]
+        command: Option<CompatSubcommand>,
         /// Baseline contract WASM, or `-` to read from stdin.
         old: Option<PathBuf>,
         /// Updated contract WASM, or `-` to read from stdin (not both).
         new: Option<PathBuf>,
-        #[command(subcommand)]
-        command: Option<CompatCommand>,
         /// Compatibility policy: `strict`, `lenient`, or `additive` (overrides the project config).
-        #[arg(long, conflicts_with = "policy_file")]
+        #[arg(long, conflicts_with = "policy_file", global = true)]
         policy: Option<String>,
         /// Compatibility policy document (`.yml`, `.yaml`, `.toml`, or `.json`).
-        #[arg(long, value_name = "FILE")]
+        #[arg(long, value_name = "FILE", global = true)]
         policy_file: Option<PathBuf>,
         /// Explicit JSON compatibility waiver file.
         #[arg(long, value_name = "FILE")]
@@ -261,12 +262,15 @@ enum Command {
     Fingerprint {
         /// Path to a `.wasm` file, or `-` to read from stdin.
         wasm: PathBuf,
-        /// Print per-component digests (artifact, contract spec, canonical interface).
+        /// Print per-component input digests.
         #[arg(long)]
         explain: bool,
         /// Exclude a named custom section from the artifact fingerprint.
         #[arg(long = "ignore-custom-section", value_name = "NAME")]
         ignore_custom_section: Vec<String>,
+        /// Hash only the contract specification and canonical interface.
+        #[arg(long)]
+        source_only: bool,
     },
     /// Inspect a deployed contract using an RPC fixture or live endpoint.
     #[command(subcommand)]
@@ -319,7 +323,13 @@ enum Command {
 }
 
 #[derive(Debug, Subcommand)]
-enum CompatCommand {
+enum CompatSubcommand {
+    /// Explain how a change kind is classified by the active compatibility policy.
+    Explain {
+        /// Stable snake_case change kind (for example `function_removed`).
+        #[arg(value_name = "CHANGE_KIND")]
+        change_kind: String,
+    },
     /// Compare strict and lenient verdicts by change kind. Exit follows strict.
     Matrix {
         /// Baseline WASM or canonical interface JSON.
@@ -1111,7 +1121,8 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
                 limit: *limit,
             };
             event_filter.validate()?;
-            let filtered = observatory_events::filter(&events, &event_filter);
+            let ordered = observatory_events::sort_events(&events);
+            let filtered = observatory_events::filter(&ordered, &event_filter);
             let payload = serde_json::json!({
                 "total": events.len(),
                 "returned": filtered.len(),
@@ -1171,97 +1182,222 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             Ok(ObservatoryExit::Success)
         }
         Command::Compat {
+            command,
             old,
             new,
             policy,
             policy_file,
             waiver_file,
-            command: None,
-        } => {
-            let old = old
-                .as_ref()
-                .ok_or_else(|| ObservatoryError::invalid("compat requires OLD and NEW inputs"))?;
-            let new = new
-                .as_ref()
-                .ok_or_else(|| ObservatoryError::invalid("compat requires OLD and NEW inputs"))?;
-            reject_two_stdin(old, new)?;
-            let (policy, policy_source) = if let Some(path) = policy_file {
-                (
-                    observatory_platform::load_policy(path)?,
-                    path.display().to_string(),
-                )
-            } else if let Some(name) = policy.as_deref() {
-                let policy = match name {
-                    "strict" => observatory_platform::CompatibilityPolicy::strict(),
-                    "lenient" => observatory_platform::CompatibilityPolicy::lenient(),
-                    "additive" => observatory_platform::CompatibilityPolicy::additive(),
-                    other => {
-                        return Err(ObservatoryError::invalid(format!(
-                            "unknown policy `{other}`; expected strict, lenient, or additive"
-                        )))
-                    }
-                };
-                (policy, format!("preset:{name}"))
-            } else {
-                let selected_profile = project.selected_profile(cli.profile.as_deref())?;
-                let profile_name = cli.profile.as_deref().or(project.profile.as_deref());
-                let policy = project.compatibility_policy_for(cli.profile.as_deref())?;
-                let source = if selected_profile.is_some_and(|profile| profile.policy.is_some()) {
-                    profile_name.unwrap_or("profile").to_string()
-                } else if let Some(path) = &config_path {
-                    path.display().to_string()
-                } else {
-                    "default".to_string()
-                };
-                (policy, source)
-            };
-            let old_interface = load_interface(old)?;
-            let new_interface = load_interface(new)?;
-            let assessment = if let Some(path) = waiver_file {
-                let bytes = observatory_core::limits::read_bounded(
-                    std::fs::File::open(path).map_err(ObservatoryError::Io)?,
-                    1024 * 1024,
-                    "compatibility waiver file",
+        } => match command {
+            Some(CompatSubcommand::Explain { change_kind }) => {
+                if old.is_some() || new.is_some() {
+                    return Err(ObservatoryError::invalid(
+                        "`compat explain` accepts a change kind, not WASM inputs",
+                    ));
+                }
+                let kind = parse_change_kind(change_kind)?;
+                let (policy, policy_source) = resolve_compatibility_policy(
+                    &project,
+                    config_path.as_deref(),
+                    cli.profile.as_deref(),
+                    policy.as_deref(),
+                    policy_file.as_deref(),
                 )?;
-                let waiver: observatory_compat::CompatibilityWaiverFile =
-                    serde_json::from_slice(&bytes).map_err(|error| {
-                        ObservatoryError::decode(format!(
-                            "invalid compatibility waiver JSON in `{}`: {error}",
-                            path.display()
-                        ))
-                    })?;
-                observatory_compat::assess_with_waivers(
+                let breaking = policy.is_breaking(kind);
+                let classification = if breaking { "breaking" } else { "non-breaking" };
+                let line = format!(
+                    "{} is {classification} under policy source `{policy_source}`.",
+                    kind.as_str()
+                );
+                let payload = serde_json::json!({
+                    "change_kind": kind.as_str(),
+                    "breaking": breaking,
+                    "policy_source": policy_source,
+                });
+                emit(format, cli.compact, "compat", &payload, || {
+                    println!("{line}")
+                })?;
+                Ok(ObservatoryExit::Success)
+            }
+            Some(CompatSubcommand::Matrix {
+                old,
+                new,
+                policy_files,
+            }) => {
+                reject_two_stdin(old, new)?;
+                let old_interface = load_interface(old)?;
+                let new_interface = load_interface(new)?;
+                let strict = assess(
                     &old_interface,
                     &new_interface,
-                    policy,
-                    &waiver,
-                    &observatory_audit::current_utc_date(),
-                )?
-            } else {
-                assess(&old_interface, &new_interface, policy)
+                    observatory_platform::CompatibilityPolicy::strict(),
+                );
+                let lenient = assess(
+                    &old_interface,
+                    &new_interface,
+                    observatory_platform::CompatibilityPolicy::lenient(),
+                );
+                let custom_policies = policy_files
+                    .iter()
+                    .map(|path| {
+                        observatory_platform::load_policy(path)
+                            .map(|policy| (path.display().to_string(), policy))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let mut rows = Vec::new();
+                for kind in observatory_diff::ChangeKind::ALL {
+                    let strict_count =
+                        strict.diff.summary.by_kind.get(&kind).copied().unwrap_or(0);
+                    if strict_count == 0 {
+                        continue;
+                    }
+                    let has_substantive_change = strict.diff.changes.iter().any(|change| {
+                        change.kind == kind && change.severity != Severity::Informational
+                    });
+                    rows.push(serde_json::json!({
+                        "kind": kind.as_str(),
+                        "count": strict_count,
+                        "strict": if has_substantive_change && strict.policy.is_breaking(kind) { "breaking" } else { "note" },
+                        "lenient": if has_substantive_change && lenient.policy.is_breaking(kind) { "breaking" } else { "note" },
+                        "custom": custom_policies.iter().map(|(name, policy)| serde_json::json!({"policy": name, "blocks": has_substantive_change && policy.is_breaking(kind)})).collect::<Vec<_>>(),
+                    }));
+                }
+                let payload = serde_json::json!({
+                    "rows": rows,
+                    "strict_status": strict.status,
+                    "lenient_status": lenient.status,
+                });
+                emit(format, cli.compact, "matrix", &payload, || {
+                    print!("kind\tcount\tstrict\tlenient");
+                    for (name, _) in &custom_policies {
+                        print!("\t{name}");
+                    }
+                    println!();
+                    for row in payload["rows"].as_array().into_iter().flatten() {
+                        print!(
+                            "{}\t{}\t{}\t{}",
+                            row["kind"].as_str().unwrap_or_default(),
+                            row["count"],
+                            row["strict"].as_str().unwrap_or_default(),
+                            row["lenient"].as_str().unwrap_or_default()
+                        );
+                        for verdict in row["custom"].as_array().into_iter().flatten() {
+                            print!(
+                                "\t{}",
+                                if verdict["blocks"] == true {
+                                    "breaking"
+                                } else {
+                                    "note"
+                                }
+                            );
+                        }
+                        println!();
+                    }
+                })?;
+                Ok(match strict.status {
+                    CompatibilityStatus::Incompatible => ObservatoryExit::Incompatible,
+                    _ => ObservatoryExit::Success,
+                })
             }
-            .with_policy_source(policy_source);
-            emit(format, cli.compact, "compat", &assessment, || {
-                print_compat(&assessment)
-            })?;
-            Ok(match assessment.status {
-                CompatibilityStatus::Incompatible => ObservatoryExit::Incompatible,
-                _ => ObservatoryExit::Success,
-            })
-        }
+            None => {
+                let old = old.as_ref().ok_or_else(|| {
+                    ObservatoryError::invalid("compat requires OLD and NEW WASM inputs")
+                })?;
+                let new = new.as_ref().ok_or_else(|| {
+                    ObservatoryError::invalid("compat requires OLD and NEW WASM inputs")
+                })?;
+                reject_two_stdin(old, new)?;
+                let (policy, policy_source) = resolve_compatibility_policy(
+                    &project,
+                    config_path.as_deref(),
+                    cli.profile.as_deref(),
+                    policy.as_deref(),
+                    policy_file.as_deref(),
+                )?;
+                let old_interface = load_interface(old)?;
+                let new_interface = load_interface(new)?;
+                let assessment = if let Some(path) = waiver_file {
+                    let bytes = observatory_core::limits::read_bounded(
+                        std::fs::File::open(path).map_err(ObservatoryError::Io)?,
+                        1024 * 1024,
+                        "compatibility waiver file",
+                    )?;
+                    let waiver: observatory_compat::CompatibilityWaiverFile =
+                        serde_json::from_slice(&bytes).map_err(|error| {
+                            ObservatoryError::decode(format!(
+                                "invalid compatibility waiver JSON in `{}`: {error}",
+                                path.display()
+                            ))
+                        })?;
+                    observatory_compat::assess_with_waivers(
+                        &old_interface,
+                        &new_interface,
+                        policy,
+                        &waiver,
+                        &observatory_audit::current_utc_date(),
+                    )?
+                } else {
+                    assess(&old_interface, &new_interface, policy)
+                }
+                .with_policy_source(policy_source);
+                emit(format, cli.compact, "compat", &assessment, || {
+                    print_compat(&assessment)
+                })?;
+                Ok(match assessment.status {
+                    CompatibilityStatus::Incompatible => ObservatoryExit::Incompatible,
+                    _ => ObservatoryExit::Success,
+                })
+            }
+        },
+        Command::Fingerprint {
+            wasm,
+            explain,
+            ignore_custom_section,
+            source_only,
+        } => {
+            if *source_only {
+                let bytes = load_wasm_input(wasm)?;
+                let spec = observatory_wasm::extract_custom_section(
+                    &bytes,
+                    observatory_wasm::CONTRACT_SPEC_SECTION,
+                )?
+                .ok_or_else(|| {
+                    ObservatoryError::invalid("--source-only requires a contractspecv0 section")
+                })?;
+                let interface = ContractInterface::from_wasm(&bytes)?;
+                let canonical = interface.canonical_json()?;
+                let source_fingerprint =
+                    observatory_wasm::source_only_fingerprint(&spec, &canonical);
+                let mut payload = serde_json::json!({
+                    "mode": "source_only",
+                    "algorithm": observatory_wasm::FingerprintAlgorithm::Sha256.as_str(),
+                    "version": observatory_wasm::SOURCE_ONLY_FINGERPRINT_VERSION,
+                    "source_only_sha256": source_fingerprint,
+                });
+                if *explain {
+                    payload["components"] = serde_json::json!([
+                        {
+                            "name": "contract_spec",
+                            "size_bytes": spec.len() as u64,
+                            "sha256": observatory_wasm::artifact_fingerprint(&spec),
+                        },
+                        {
+                            "name": "canonical_interface",
+                            "size_bytes": canonical.len() as u64,
+                            "sha256": observatory_wasm::artifact_fingerprint(&canonical),
+                        },
+                    ]);
+                }
+                emit(format, cli.compact, "fingerprint", &payload, || {
+                    print_fingerprint(&payload)
+                })?;
+                return Ok(ObservatoryExit::Success);
+            }
+
         Command::Matrix {
             old,
             new,
             policy_files,
-        }
-        | Command::Compat {
-            command:
-                Some(CompatCommand::Matrix {
-                    old,
-                    new,
-                    policy_files,
-                }),
-            ..
         } => {
             reject_two_stdin(old, new)?;
             let old_interface = load_interface(old)?;
@@ -1337,11 +1473,6 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
                 _ => ObservatoryExit::Success,
             })
         }
-        Command::Fingerprint {
-            wasm,
-            explain,
-            ignore_custom_section,
-        } => {
             // Hash by streaming so large artifacts are not buffered whole. The
             // interface fingerprint still needs the bytes; when the artifact
             // exceeds the load bound it is simply omitted. Stdin is read once.
@@ -1936,6 +2067,62 @@ fn load_config(cli: &Cli) -> Result<LoadedConfig> {
     let directory = std::env::current_dir().map_err(ObservatoryError::Io)?;
     let (path, project) = observatory_platform::ProjectConfig::discover_with_env(&directory, &env)?;
     Ok(LoadedConfig { project, path })
+}
+
+fn parse_change_kind(name: &str) -> Result<ChangeKind> {
+    ChangeKind::ALL
+        .into_iter()
+        .find(|kind| kind.as_str() == name)
+        .ok_or_else(|| {
+            let valid = ChangeKind::ALL
+                .iter()
+                .map(|kind| kind.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            ObservatoryError::invalid(format!(
+                "unknown change kind `{name}`; expected one of: {valid}"
+            ))
+        })
+}
+
+fn resolve_compatibility_policy(
+    project: &observatory_platform::ProjectConfig,
+    config_path: Option<&Path>,
+    profile: Option<&str>,
+    policy_name: Option<&str>,
+    policy_file: Option<&Path>,
+) -> Result<(observatory_platform::CompatibilityPolicy, String)> {
+    if let Some(path) = policy_file {
+        return Ok((
+            observatory_platform::load_policy(path)?,
+            path.display().to_string(),
+        ));
+    }
+    if let Some(name) = policy_name {
+        let policy = match name {
+            "strict" => observatory_platform::CompatibilityPolicy::strict(),
+            "lenient" => observatory_platform::CompatibilityPolicy::lenient(),
+            "additive" => observatory_platform::CompatibilityPolicy::additive(),
+            other => {
+                return Err(ObservatoryError::invalid(format!(
+                    "unknown policy `{other}`; expected strict, lenient, or additive"
+                )))
+            }
+        };
+        return Ok((policy, format!("preset:{name}")));
+    }
+
+    let selected_profile = project.selected_profile(profile)?;
+    let profile_name = profile.or(project.profile.as_deref());
+    let policy = project.compatibility_policy_for(profile)?;
+    let source = if selected_profile.is_some_and(|profile| profile.policy.is_some()) {
+        profile_name.unwrap_or("profile").to_string()
+    } else if let Some(path) = config_path {
+        path.display().to_string()
+    } else {
+        "default".to_string()
+    };
+    Ok((policy, source))
 }
 
 fn resolve_network(
@@ -3178,6 +3365,26 @@ fn print_compat(assessment: &observatory_compat::CompatibilityAssessment) {
 }
 
 fn print_fingerprint(payload: &serde_json::Value) {
+    if payload["mode"] == "source_only" {
+        println!("mode: source_only");
+        println!("algorithm: {}", payload["algorithm"]);
+        println!("version: {}", payload["version"]);
+        println!("source_only_sha256: {}", payload["source_only_sha256"]);
+        if let Some(components) = payload["components"].as_array() {
+            println!("components:");
+            for component in components {
+                let name = component["name"].as_str().unwrap_or("<unknown>");
+                let size = component["size_bytes"].as_u64().map_or_else(
+                    || "<unavailable>".to_string(),
+                    |bytes| format!("{bytes} bytes"),
+                );
+                let digest = component["sha256"].as_str().unwrap_or("<none>");
+                println!("  {name}: {size} sha256={digest}");
+            }
+        }
+        return;
+    }
+
     println!(
         "algorithm: {}",
         payload["algorithm"]

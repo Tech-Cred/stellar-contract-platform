@@ -1,9 +1,10 @@
-//! Validation of references to named user-defined types.
+//! Validation of duplicate entity names and references to named user-defined types.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use stellar_xdr::ScSpecEntry;
 
 use crate::model::{ContractSpec, SpecType};
 
@@ -19,22 +20,33 @@ pub enum SpecValidationError {
         /// nested generic container path.
         path: String,
     },
+    /// Two declarations in the same entity namespace have the same name.
+    DuplicateEntityName {
+        /// Entity namespace: `function`, `type`, or `event`.
+        entity_kind: String,
+        /// Name shared by the duplicate declarations.
+        name: String,
+        /// Paths to the first and duplicate declarations.
+        path: String,
+    },
 }
 
 impl SpecValidationError {
-    /// The unresolved type name.
+    /// The unresolved type name or duplicated entity name.
     #[must_use]
     pub fn type_name(&self) -> &str {
         match self {
-            SpecValidationError::UnknownType { name, .. } => name,
+            SpecValidationError::UnknownType { name, .. }
+            | SpecValidationError::DuplicateEntityName { name, .. } => name,
         }
     }
 
-    /// The path of the entity that references the unresolved type.
+    /// The reference location or duplicate declaration locations.
     #[must_use]
     pub fn path(&self) -> &str {
         match self {
-            SpecValidationError::UnknownType { path, .. } => path,
+            SpecValidationError::UnknownType { path, .. }
+            | SpecValidationError::DuplicateEntityName { path, .. } => path,
         }
     }
 }
@@ -45,11 +57,124 @@ impl fmt::Display for SpecValidationError {
             SpecValidationError::UnknownType { name, path } => {
                 write!(f, "reference to unknown type `{name}` at {path}")
             }
+            SpecValidationError::DuplicateEntityName {
+                entity_kind,
+                name,
+                path,
+            } => {
+                write!(f, "duplicate {entity_kind} name `{name}` at {path}")
+            }
         }
     }
 }
 
 impl std::error::Error for SpecValidationError {}
+
+/// Return every duplicate declaration in `spec`, keeping function, type, and
+/// event names in separate namespaces. Structs, unions, enums, and error enums
+/// share the `type` namespace.
+#[must_use]
+pub fn duplicate_entity_names(spec: &ContractSpec) -> Vec<SpecValidationError> {
+    let mut entries = Vec::new();
+    entries.extend(
+        spec.functions
+            .iter()
+            .enumerate()
+            .map(|(index, item)| ("function", item.name.clone(), format!("functions[{index}]"))),
+    );
+    entries.extend(
+        spec.structs
+            .iter()
+            .enumerate()
+            .map(|(index, item)| ("type", item.name.clone(), format!("structs[{index}]"))),
+    );
+    entries.extend(
+        spec.unions
+            .iter()
+            .enumerate()
+            .map(|(index, item)| ("type", item.name.clone(), format!("unions[{index}]"))),
+    );
+    entries.extend(
+        spec.enums
+            .iter()
+            .enumerate()
+            .map(|(index, item)| ("type", item.name.clone(), format!("enums[{index}]"))),
+    );
+    entries.extend(
+        spec.error_enums
+            .iter()
+            .enumerate()
+            .map(|(index, item)| ("type", item.name.clone(), format!("error_enums[{index}]"))),
+    );
+    entries.extend(
+        spec.events
+            .iter()
+            .enumerate()
+            .map(|(index, item)| ("event", item.name.clone(), format!("events[{index}]"))),
+    );
+    find_duplicate_names(entries)
+}
+
+/// Return duplicate declarations from decoded XDR entries before normalization.
+#[must_use]
+pub fn duplicate_entity_names_in_entries(entries: &[ScSpecEntry]) -> Vec<SpecValidationError> {
+    let names = entries.iter().enumerate().map(|(index, entry)| {
+        let (kind, name) = match entry {
+            ScSpecEntry::FunctionV0(item) => ("function", item.name.0.to_string()),
+            ScSpecEntry::UdtStructV0(item) => ("type", item.name.to_string()),
+            ScSpecEntry::UdtUnionV0(item) => ("type", item.name.to_string()),
+            ScSpecEntry::UdtEnumV0(item) => ("type", item.name.to_string()),
+            ScSpecEntry::UdtErrorEnumV0(item) => ("type", item.name.to_string()),
+            ScSpecEntry::EventV0(item) => ("event", item.name.0.to_string()),
+        };
+        (kind, name, format!("spec entries[{index}]"))
+    });
+    find_duplicate_names(names)
+}
+
+/// Reject duplicate function, type, or event names in a normalized spec.
+///
+/// Functions, user-defined types, and events have separate name namespaces, so
+/// the same name may appear once in each. All user-defined type declarations
+/// share one namespace.
+pub fn validate_unique_entity_names(
+    spec: &ContractSpec,
+) -> std::result::Result<(), SpecValidationError> {
+    duplicate_entity_names(spec)
+        .into_iter()
+        .next()
+        .map_or(Ok(()), Err)
+}
+
+/// Reject duplicate names in decoded entries before they are normalized.
+pub fn validate_unique_entity_names_in_entries(
+    entries: &[ScSpecEntry],
+) -> std::result::Result<(), SpecValidationError> {
+    duplicate_entity_names_in_entries(entries)
+        .into_iter()
+        .next()
+        .map_or(Ok(()), Err)
+}
+
+fn find_duplicate_names(
+    entries: impl IntoIterator<Item = (&'static str, String, String)>,
+) -> Vec<SpecValidationError> {
+    let mut seen: BTreeMap<&'static str, BTreeMap<String, String>> = BTreeMap::new();
+    let mut errors = Vec::new();
+    for (kind, name, path) in entries {
+        let names = seen.entry(kind).or_default();
+        if let Some(first_path) = names.get(&name) {
+            errors.push(SpecValidationError::DuplicateEntityName {
+                entity_kind: kind.to_string(),
+                name,
+                path: format!("{first_path} and {path}"),
+            });
+        } else {
+            names.insert(name, path);
+        }
+    }
+    errors
+}
 
 /// Validate that every user-defined type reference resolves to a type declared
 /// by `spec`.
@@ -215,6 +340,96 @@ mod tests {
             }],
             ..empty_spec()
         }
+    }
+
+    #[test]
+    fn duplicate_names_are_reported_with_kind_name_and_locations() {
+        let spec = ContractSpec {
+            functions: vec![
+                SpecFunction {
+                    name: "shared".to_string(),
+                    doc: String::new(),
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                },
+                SpecFunction {
+                    name: "shared".to_string(),
+                    doc: String::new(),
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                },
+            ],
+            structs: vec![SpecStruct {
+                name: "Type".to_string(),
+                doc: String::new(),
+                fields: Vec::new(),
+            }],
+            enums: vec![SpecEnum {
+                name: "Type".to_string(),
+                doc: String::new(),
+                cases: Vec::new(),
+            }],
+            events: vec![
+                SpecEvent {
+                    name: "shared".to_string(),
+                    doc: String::new(),
+                    prefix_topics: Vec::new(),
+                    params: Vec::new(),
+                    data_format: "single_value".to_string(),
+                },
+                SpecEvent {
+                    name: "shared".to_string(),
+                    doc: String::new(),
+                    prefix_topics: Vec::new(),
+                    params: Vec::new(),
+                    data_format: "single_value".to_string(),
+                },
+            ],
+            ..empty_spec()
+        };
+        let errors = duplicate_entity_names(&spec);
+        assert_eq!(errors.len(), 3);
+        assert_eq!(
+            errors[0].to_string(),
+            "duplicate function name `shared` at functions[0] and functions[1]"
+        );
+        assert_eq!(
+            errors[1].to_string(),
+            "duplicate type name `Type` at structs[0] and enums[0]"
+        );
+        assert_eq!(
+            errors[2].to_string(),
+            "duplicate event name `shared` at events[0] and events[1]"
+        );
+        assert_eq!(errors[1].type_name(), "Type");
+        assert_eq!(errors[1].path(), "structs[0] and enums[0]");
+    }
+
+    #[test]
+    fn function_type_and_event_namespaces_may_share_a_name() {
+        let spec = ContractSpec {
+            functions: vec![SpecFunction {
+                name: "Shared".to_string(),
+                doc: String::new(),
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+            }],
+            structs: vec![SpecStruct {
+                name: "Shared".to_string(),
+                doc: String::new(),
+                fields: Vec::new(),
+            }],
+            events: vec![SpecEvent {
+                name: "Shared".to_string(),
+                doc: String::new(),
+                prefix_topics: Vec::new(),
+                params: Vec::new(),
+                data_format: "single_value".to_string(),
+            }],
+            ..empty_spec()
+        };
+        assert!(duplicate_entity_names(&spec).is_empty());
+        assert!(validate_unique_entity_names(&spec).is_ok());
     }
 
     #[test]
