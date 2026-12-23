@@ -190,6 +190,9 @@ enum Command {
         /// Filter by event type.
         #[arg(long = "type")]
         event_type: Option<String>,
+        /// Exclude diagnostic events.
+        #[arg(long)]
+        exclude_diagnostic: bool,
         /// Only return events at or after this ledger sequence (inclusive).
         #[arg(long, value_name = "LEDGER")]
         from_ledger: Option<u32>,
@@ -199,6 +202,9 @@ enum Command {
         /// Limit the number of returned events.
         #[arg(long)]
         limit: Option<usize>,
+        /// Summarize the filtered event counts by contract and type.
+        #[arg(long)]
+        summary: bool,
         /// RPC endpoint URL for live `getEvents` (requires the `live` feature).
         #[arg(long, value_name = "URL")]
         rpc_url: Option<String>,
@@ -272,6 +278,9 @@ enum Command {
         #[arg(long)]
         source_only: bool,
     },
+    /// Query RPC endpoint metadata.
+    #[command(subcommand)]
+    Rpc(RpcCommand),
     /// Inspect a deployed contract using an RPC fixture or live endpoint.
     #[command(subcommand)]
     Deployment(DeploymentCommand),
@@ -389,6 +398,22 @@ enum DeploymentCommand {
     Manifest {
         /// Path to the deployment comparison manifest.
         manifest: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RpcCommand {
+    /// Display the network served by an RPC endpoint.
+    Network {
+        /// JSON fixture mapping RPC method to result.
+        #[arg(long)]
+        rpc_fixture: Option<PathBuf>,
+        /// Network label used to select the endpoint and check its passphrase.
+        #[arg(long)]
+        network: Option<String>,
+        /// RPC endpoint URL for the live transport (or use configured `rpc.endpoint`).
+        #[arg(long, value_name = "URL")]
+        rpc_url: Option<String>,
     },
 }
 
@@ -605,6 +630,8 @@ enum FormatArg {
     Json,
     /// SARIF 2.1.0 for audit findings (requires `inspect --security`).
     Sarif,
+    /// CSV for `events` records.
+    Csv,
     /// JUnit XML for batch verification results (requires `verify batch`).
     Junit,
 }
@@ -615,6 +642,7 @@ impl From<FormatArg> for OutputFormat {
             FormatArg::Text => OutputFormat::Human,
             FormatArg::Json => OutputFormat::Json,
             FormatArg::Sarif => OutputFormat::Sarif,
+            FormatArg::Csv => OutputFormat::Human,
             // JUnit is handled separately by the CLI before `run`.
             FormatArg::Junit => OutputFormat::Human,
         }
@@ -656,6 +684,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::Compat { .. } => "compat",
         Command::Matrix { .. } => "matrix",
         Command::Fingerprint { .. } => "fingerprint",
+        Command::Rpc(_) => "rpc",
         Command::Deployment(_) => "deployment",
         Command::Verify(_) => "verify",
         Command::Audit(_) => "audit",
@@ -698,6 +727,10 @@ const SCHEMAS: &[(&str, &str)] = &[
         include_str!("../../../docs/schemas/events.schema.json"),
     ),
     (
+        "events.summary",
+        include_str!("../../../docs/schemas/events.summary.schema.json"),
+    ),
+    (
         "fingerprint",
         include_str!("../../../docs/schemas/fingerprint.schema.json"),
     ),
@@ -732,6 +765,10 @@ const SCHEMAS: &[(&str, &str)] = &[
     (
         "repro.sbom.cyclonedx",
         include_str!("../../../docs/schemas/repro.sbom.cyclonedx.schema.json"),
+    ),
+    (
+        "rpc.network",
+        include_str!("../../../docs/schemas/rpc.network.schema.json"),
     ),
     (
         "security",
@@ -871,6 +908,18 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
         return Err(ObservatoryError::invalid(
             "--compact requires JSON output (`--json` or `--format json`)",
         ));
+    }
+    if cli.format == FormatArg::Csv && !cli.json {
+        if !matches!(&cli.command, Command::Events { .. }) {
+            return Err(ObservatoryError::invalid(
+                "`--format csv` is only available for `events`",
+            ));
+        }
+        if matches!(&cli.command, Command::Events { summary: true, .. }) {
+            return Err(ObservatoryError::invalid(
+                "`--format csv` cannot be combined with `events --summary`",
+            ));
+        }
     }
     if format == OutputFormat::Sarif
         && !matches!(&cli.command, Command::Inspect { security: true, .. })
@@ -1080,9 +1129,11 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             contract,
             topic,
             event_type,
+            exclude_diagnostic,
             from_ledger,
             to_ledger,
             limit,
+            summary,
             rpc_url,
             network,
         } => {
@@ -1116,6 +1167,7 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
                 contract: contract.clone(),
                 topic,
                 event_type: event_type.clone(),
+                exclude_diagnostic: *exclude_diagnostic,
                 from_ledger: *from_ledger,
                 to_ledger: *to_ledger,
                 limit: *limit,
@@ -1123,6 +1175,20 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             event_filter.validate()?;
             let ordered = observatory_events::sort_events(&events);
             let filtered = observatory_events::filter(&ordered, &event_filter);
+            if *summary {
+                let payload = serde_json::json!({
+                    "total": filtered.len(),
+                    "groups": observatory_events::summarize(&filtered),
+                });
+                emit(format, cli.compact, "events.summary", &payload, || {
+                    print_events_summary(&payload)
+                })?;
+                return Ok(ObservatoryExit::Success);
+            }
+            if cli.format == FormatArg::Csv && !cli.json {
+                print_events_csv(&filtered);
+                return Ok(ObservatoryExit::Success);
+            }
             let payload = serde_json::json!({
                 "total": events.len(),
                 "returned": filtered.len(),
@@ -1551,6 +1617,55 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             }
             emit(format, cli.compact, "fingerprint", &payload, || {
                 print_fingerprint(&payload)
+            })?;
+            Ok(ObservatoryExit::Success)
+        }
+        Command::Rpc(RpcCommand::Network {
+            rpc_fixture,
+            network,
+            rpc_url,
+        }) => {
+            let network = resolve_rpc_network(&project, cli.profile.as_deref(), network);
+            let expected_network = network.parse::<Network>()?;
+            let client = rpc_client(
+                &project,
+                cli.profile.as_deref(),
+                rpc_fixture.as_deref(),
+                rpc_url.as_deref(),
+                &network,
+            )?;
+            let endpoint_host = if rpc_fixture.is_some() {
+                rpc_endpoint(
+                    &project,
+                    cli.profile.as_deref(),
+                    rpc_url.as_deref(),
+                    &network,
+                )?
+                .host()
+                .to_string()
+            } else {
+                client.endpoint().host().to_string()
+            };
+            let info = client.get_network()?;
+            let matches_expected = info.passphrase == expected_network.passphrase();
+            let warning = (!matches_expected).then(|| {
+                format!(
+                    "RPC endpoint `{endpoint_host}` reports an unexpected network passphrase; expected {} ({}) but received `{}`",
+                    expected_network.name(),
+                    expected_network.passphrase(),
+                    info.passphrase
+                )
+            });
+            let payload = serde_json::json!({
+                "endpoint_host": endpoint_host,
+                "network": expected_network.name(),
+                "passphrase": info.passphrase,
+                "protocol_version": info.protocol_version,
+                "matches_expected": matches_expected,
+                "warning": warning,
+            });
+            emit(format, cli.compact, "rpc.network", &payload, || {
+                print_rpc_network(&payload)
             })?;
             Ok(ObservatoryExit::Success)
         }
@@ -2027,7 +2142,7 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
                 "version": env!("CARGO_PKG_VERSION"),
                 "schema_version": observatory_core::SCHEMA_VERSION,
                 "capabilities": [
-                    "inspect", "spec", "events", "diff", "compat",
+                    "inspect", "spec", "events", "rpc", "diff", "compat",
                     "fingerprint", "deployment", "verify", "repro", "doctor"
                 ],
                 "rpc_transport": rpc_transport_description(),
@@ -2131,6 +2246,17 @@ fn resolve_network(
 ) -> String {
     provided
         .clone()
+        .unwrap_or_else(|| project.effective_network().to_string())
+}
+
+fn resolve_rpc_network(
+    project: &observatory_platform::ProjectConfig,
+    profile: Option<&str>,
+    provided: &Option<String>,
+) -> String {
+    provided
+        .clone()
+        .or_else(|| profile.or(project.profile.as_deref()).map(str::to_string))
         .unwrap_or_else(|| project.effective_network().to_string())
 }
 
@@ -2352,6 +2478,22 @@ fn with_rpc_cache<T: Transport>(
         Some(config) => client.with_cache_config(config),
         None => client,
     })
+}
+
+fn rpc_endpoint(
+    project: &observatory_platform::ProjectConfig,
+    profile: Option<&str>,
+    rpc_url: Option<&str>,
+    network: &str,
+) -> Result<Endpoint> {
+    if let Some(url) = rpc_url {
+        return Endpoint::parse(url);
+    }
+    if let Some(url) = project.rpc_endpoint_for(profile)? {
+        return Endpoint::parse(url);
+    }
+    let network: Network = network.parse()?;
+    Endpoint::parse(network.default_rpc_url())
 }
 
 #[cfg(feature = "live")]
@@ -3311,6 +3453,62 @@ fn print_events(payload: &serde_json::Value) {
     }
 }
 
+fn print_events_summary(payload: &serde_json::Value) {
+    println!("events: {}", payload["total"]);
+    if let Some(groups) = payload["groups"].as_array() {
+        for group in groups {
+            let contract = group["contract_id"].as_str().unwrap_or("<none>");
+            let event_type = group["event_type"].as_str().unwrap_or("");
+            println!("  {contract} {event_type}: {}", group["count"]);
+        }
+    }
+}
+
+fn print_events_csv(events: &[observatory_events::EventRecord]) {
+    let mut output = String::from("ledger,tx_hash,contract_id,event_type,topics,data\r\n");
+    for event in events {
+        let cells = [
+            serde_json::json!(event.ledger).to_string(),
+            serde_json::json!(&event.tx_hash).to_string(),
+            serde_json::json!(&event.contract_id).to_string(),
+            serde_json::json!(&event.event_type).to_string(),
+            serde_json::json!(&event.topics).to_string(),
+            event.data.clone(),
+        ];
+        output.push_str(
+            &cells
+                .iter()
+                .map(|cell| csv_escape(cell))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        output.push_str("\r\n");
+    }
+    write_report_bytes(output.as_bytes());
+}
+
+fn csv_escape(cell: &str) -> String {
+    if cell.contains(',') || cell.contains('"') || cell.contains('\r') || cell.contains('\n') {
+        format!("\"{}\"", cell.replace('"', "\"\""))
+    } else {
+        cell.to_string()
+    }
+}
+
+fn print_rpc_network(payload: &serde_json::Value) {
+    println!("endpoint: {}", payload["endpoint_host"]);
+    println!("expected network: {}", payload["network"]);
+    println!("passphrase: {}", payload["passphrase"]);
+    if !payload["protocol_version"].is_null() {
+        println!("protocol version: {}", payload["protocol_version"]);
+    }
+    if let Some(warning) = payload["warning"].as_str() {
+        println!("warning: {warning}");
+    } else {
+        println!("network passphrase matches configuration");
+    }
+}
+
 fn print_diff(result: &observatory_diff::InterfaceDiff) {
     println!(
         "changes: {} breaking, {} non-breaking, {} informational",
@@ -3709,4 +3907,20 @@ fn print_batch(batch: &observatory_verify::BatchVerification) {
         batch.summary.mismatched,
         batch.summary.insufficient_data
     );
+}
+
+#[cfg(test)]
+mod csv_tests {
+    use super::csv_escape;
+
+    #[test]
+    fn csv_escaping_quotes_commas_quotes_and_line_breaks() {
+        assert_eq!(csv_escape("plain"), "plain");
+        assert_eq!(csv_escape("comma,value"), "\"comma,value\"");
+        assert_eq!(csv_escape("quote\"value"), "\"quote\"\"value\"");
+        assert_eq!(
+            csv_escape("line one\r\nline two"),
+            "\"line one\r\nline two\""
+        );
+    }
 }

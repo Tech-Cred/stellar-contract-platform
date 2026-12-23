@@ -179,6 +179,7 @@ pub fn document() -> Value {
                         "contract": { "type": ["string", "null"] },
                         "topic": { "type": ["string", "null"] },
                         "type": { "type": ["string", "null"] },
+                        "exclude_diagnostic": { "type": "boolean", "default": false },
                         "limit": {
                             "type": ["integer", "null"],
                             "minimum": 1,
