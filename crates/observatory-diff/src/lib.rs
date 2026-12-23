@@ -465,6 +465,15 @@ impl InterfaceDiff {
         self.summary.breaking > 0
     }
 
+    /// The highest severity among new changes, or `None` when there are none.
+    ///
+    /// Severity ordering is [`Severity::Informational`] <
+    /// [`Severity::NonBreaking`] < [`Severity::Breaking`].
+    #[must_use]
+    pub fn highest_severity(&self) -> Option<Severity> {
+        self.changes.iter().map(|change| change.severity).max()
+    }
+
     /// Remove allowlisted changes from the new-change list and summary while
     /// keeping them in [`Self::acknowledged_changes`] and counting them in
     /// [`DiffSummary::acknowledged`].
@@ -1592,6 +1601,30 @@ mod tests {
         assert!(result.changes.is_empty());
         assert_eq!(result.summary.total, 0);
         assert!(result.summary.by_kind.is_empty());
+    }
+
+    #[test]
+    fn highest_severity_tracks_the_strongest_change() {
+        let base = interface(vec![spec_function("a", &[], None)]);
+        let additive = interface(vec![
+            spec_function("a", &[], None),
+            spec_function("b", &[], None),
+        ]);
+        assert_eq!(
+            diff(&base, &additive).highest_severity(),
+            Some(Severity::NonBreaking)
+        );
+        let docs = interface(vec![spec_function_with_doc("a", "docs", &[], None)]);
+        assert_eq!(
+            diff(&base, &docs).highest_severity(),
+            Some(Severity::Informational)
+        );
+        let breaking = interface(vec![]);
+        assert_eq!(
+            diff(&base, &breaking).highest_severity(),
+            Some(Severity::Breaking)
+        );
+        assert_eq!(diff(&base, &base).highest_severity(), None);
     }
 
     #[test]
