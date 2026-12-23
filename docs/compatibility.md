@@ -78,6 +78,25 @@ that kind when case names are unchanged and at least one value differs.
 Relaxing a rule does **not** hide the change: it is reported as a non-breaking
 note with its path and explanation.
 
+## Explain a change kind
+
+Use `compat explain <CHANGE_KIND>` to query one rule without comparing WASM
+artifacts:
+
+```console
+observatory compat explain function_removed --policy strict
+observatory compat explain enum_case_added --policy lenient
+observatory compat explain event_changed --policy-file compat.yml
+```
+
+`CHANGE_KIND` is the stable snake_case name used in JSON and policy documents,
+such as `function_added`, `function_removed`, or `enum_case_added`. The CLI
+validates names against the diff crate's complete change-kind set and reports
+the valid names for an unknown value. `--policy strict|lenient|additive` and
+`--policy-file <FILE>` use the same presets, configuration fallback, and strict
+policy-file validation as `compat <OLD> <NEW>`. The result states whether the
+kind is breaking and identifies the resolved policy source.
+
 ## Policy document
 
 `--policy-file <FILE>` loads the rules from a document instead of a preset. The

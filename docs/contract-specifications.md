@@ -30,18 +30,24 @@ Types (`SpecType`) cover the full `SCSpecTypeDef` surface: primitives
 
 ## Validation
 
-`spec` also runs validation and reports issues:
+The `spec` parser rejects duplicate entity names before normalizing the raw
+entries. The validation API also reports duplicates as errors:
 
 - duplicate function names,
-- duplicate user-defined type names,
+- duplicate user-defined type names across structs, unions, enums, and error enums,
+- duplicate event names,
 - references to unknown types,
 - more than one return type on a function,
 - names longer than the XDR `SCSymbol` limit of 32 bytes,
-- duplicate event names (warning).
 
 Name-length validation covers function and parameter names, user-defined type
 names and their fields/cases, and event names, topics, and parameters. Overlong
 names are reported, never silently truncated.
+
+Function, user-defined type, and event names use separate namespaces, so a
+function and a type may share a name. All user-defined type declarations share
+one namespace, so a struct and enum cannot share a name. `ContractInterface`
+construction enforces the same rule.
 
 ## Documentation rendering
 

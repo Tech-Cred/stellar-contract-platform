@@ -12,6 +12,9 @@
 //!     {
 //!       "contractId": "C...",
 //!       "ledger": 123,
+//!       "transactionIndex": 0,
+//!       "operationIndex": 1,
+//!       "id": "0000000000000000001-0000000000",
 //!       "txHash": "abcd",
 //!       "type": "contract",
 //!       "topics": ["<base64 ScVal>", "<base64 ScVal>"],
@@ -45,8 +48,8 @@
 //! ```
 //!
 //! A raw event has no ledger or transaction metadata, so those fields are
-//! `null`. Its contract id, type, topics, and data are normalized exactly like
-//! a fixture entry.
+//! absent unless supplied alongside the XDR. Its contract id, type, topics, and
+//! data are normalized exactly like a fixture entry.
 //!
 //! # Limitation
 //!
@@ -68,6 +71,15 @@ pub struct EventRecord {
     pub contract_id: Option<String>,
     /// Ledger sequence, when known.
     pub ledger: Option<u32>,
+    /// Transaction index within the ledger, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transaction_index: Option<u32>,
+    /// Operation index within the transaction, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_index: Option<u32>,
+    /// Event index encoded by the RPC event id, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_index: Option<u64>,
     /// Transaction hash, when known.
     pub tx_hash: Option<String>,
     /// Event type: `system`, `contract`, or `diagnostic` (lowercase).
@@ -89,6 +101,14 @@ pub struct EventRecord {
 struct RawScValXdr {
     topics: Vec<String>,
     data: String,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct EventPosition {
+    ledger: Option<u32>,
+    transaction_index: Option<u32>,
+    operation_index: Option<u32>,
+    event_index: Option<u64>,
 }
 
 /// A parsed topic filter expression.
@@ -305,17 +325,18 @@ pub fn parse_events(value: &Value) -> Result<Vec<EventRecord>> {
 /// Parse one event object from a `getEvents` RPC result.
 ///
 /// RPC events encode `topic` and `value` as base64 `ScVal`s. The normalizer maps
-/// `contractId`, `ledger`, `txHash`, and `type`, and reuses the same rendering as
-/// fixture events. The older fixture-style `topics`/`data` keys are accepted too.
+/// `contractId`, positional metadata, `txHash`, and `type`, and reuses the same
+/// rendering as fixture events. The older fixture-style `topics`/`data` keys
+/// are accepted too.
 pub fn parse_rpc_event(value: &Value) -> Result<EventRecord> {
     let object = value
         .as_object()
         .ok_or_else(|| ObservatoryError::decode("RPC event must be a JSON object"))?;
+    let position = parse_event_position(object)?;
     let contract_id = object
         .get("contractId")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let ledger = parse_ledger(object.get("ledger"))?;
     let tx_hash = object
         .get("txHash")
         .and_then(Value::as_str)
@@ -344,7 +365,7 @@ pub fn parse_rpc_event(value: &Value) -> Result<EventRecord> {
     let (data, raw_data) = decode_rpc_scval(data)?;
     record_from_parts(
         contract_id,
-        ledger,
+        position,
         tx_hash,
         event_type,
         &decoded_topics,
@@ -369,6 +390,48 @@ pub fn parse_rpc_events(result: &Value) -> Result<Vec<EventRecord>> {
         )));
     }
     events.iter().map(parse_rpc_event).collect()
+}
+
+/// Return a new event vector in deterministic ledger-position order.
+///
+/// Known positions sort by ledger, transaction index, operation index, then
+/// event index. `None` sorts before `Some` at each position. Records tied or
+/// missing position data are ordered by contract id, transaction hash, event
+/// type, rendered topics, data, and then their raw XDR fields. Identical records
+/// remain duplicated in the returned vector.
+#[must_use]
+pub fn sort_events(events: &[EventRecord]) -> Vec<EventRecord> {
+    let mut ordered = events.to_vec();
+    ordered.sort_by(|left, right| {
+        left.ledger
+            .cmp(&right.ledger)
+            .then_with(|| left.transaction_index.cmp(&right.transaction_index))
+            .then_with(|| left.operation_index.cmp(&right.operation_index))
+            .then_with(|| left.event_index.cmp(&right.event_index))
+            .then_with(|| {
+                (
+                    &left.contract_id,
+                    &left.tx_hash,
+                    &left.event_type,
+                    &left.topics,
+                    &left.data,
+                    &left.raw_topics,
+                    &left.raw_data,
+                    &left.topic_symbols,
+                )
+                    .cmp(&(
+                        &right.contract_id,
+                        &right.tx_hash,
+                        &right.event_type,
+                        &right.topics,
+                        &right.data,
+                        &right.raw_topics,
+                        &right.raw_data,
+                        &right.topic_symbols,
+                    ))
+            })
+    });
+    ordered
 }
 
 fn decode_rpc_scval(value: &Value) -> Result<(ScVal, String)> {
@@ -421,9 +484,10 @@ pub fn filter(events: &[EventRecord], filter: &EventFilter) -> Vec<EventRecord> 
 
 /// Decode a base64 `ContractEvent` XDR blob into the normalized event shape.
 ///
-/// Raw events do not carry ledger or transaction metadata, so [`EventRecord::ledger`]
-/// and [`EventRecord::tx_hash`] are `None`. The contract id, event type, topics,
-/// and data are mapped exactly as they are for fixture `ScVal` entries.
+/// Raw events do not carry ledger or transaction position metadata, so those
+/// [`EventRecord`] fields and [`EventRecord::tx_hash`] are `None`. The contract
+/// id, event type, topics, and data are mapped exactly as they are for fixture
+/// `ScVal` entries.
 pub fn parse_contract_event_xdr(encoded: &str) -> Result<EventRecord> {
     let encoded = encoded.trim();
     if encoded.is_empty() {
@@ -456,7 +520,7 @@ fn record_from_contract_event(event: &ContractEvent) -> Result<EventRecord> {
             .contract_id
             .as_ref()
             .map(|contract_id| format!("{}", stellar_strkey::Contract(contract_id.0 .0))),
-        None,
+        EventPosition::default(),
         None,
         event.type_.name().to_ascii_lowercase(),
         body.topics.as_slice(),
@@ -468,6 +532,18 @@ fn record_from_contract_event(event: &ContractEvent) -> Result<EventRecord> {
     )
 }
 
+fn parse_event_position(object: &serde_json::Map<String, Value>) -> Result<EventPosition> {
+    Ok(EventPosition {
+        ledger: parse_ledger(object.get("ledger"))?,
+        transaction_index: parse_optional_index(
+            object.get("transactionIndex"),
+            "transactionIndex",
+        )?,
+        operation_index: parse_optional_index(object.get("operationIndex"), "operationIndex")?,
+        event_index: parse_event_index(object.get("id"))?,
+    })
+}
+
 fn parse_ledger(value: Option<&Value>) -> Result<Option<u32>> {
     let Some(raw) = value.and_then(Value::as_u64) else {
         return Ok(None);
@@ -477,9 +553,48 @@ fn parse_ledger(value: Option<&Value>) -> Result<Option<u32>> {
     })
 }
 
+fn parse_optional_index(value: Option<&Value>, field: &str) -> Result<Option<u32>> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let raw = value.as_u64().ok_or_else(|| {
+        ObservatoryError::decode(format!("event `{field}` must be a non-negative integer"))
+    })?;
+    u32::try_from(raw).map(Some).map_err(|_| {
+        ObservatoryError::decode(format!("event `{field}` value {raw} exceeds u32::MAX"))
+    })
+}
+
+fn parse_event_index(value: Option<&Value>) -> Result<Option<u64>> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let id = value
+        .as_str()
+        .ok_or_else(|| ObservatoryError::decode("event `id` must be a TOID-event-index string"))?;
+    let Some((toid, index)) = id.split_once('-') else {
+        return Err(ObservatoryError::decode(
+            "event `id` must be a TOID-event-index string",
+        ));
+    };
+    if toid.len() != 19
+        || !toid.bytes().all(|byte| byte.is_ascii_digit())
+        || index.len() != 10
+        || !index.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(ObservatoryError::decode(
+            "event `id` must contain a 19-digit TOID and 10-digit event index",
+        ));
+    }
+    index
+        .parse::<u64>()
+        .map(Some)
+        .map_err(|_| ObservatoryError::decode("event id index is out of range"))
+}
+
 fn record_from_parts(
     contract_id: Option<String>,
-    ledger: Option<u32>,
+    position: EventPosition,
     tx_hash: Option<String>,
     event_type: String,
     topics: &[ScVal],
@@ -497,7 +612,10 @@ fn record_from_parts(
 
     Ok(EventRecord {
         contract_id,
-        ledger,
+        ledger: position.ledger,
+        transaction_index: position.transaction_index,
+        operation_index: position.operation_index,
+        event_index: position.event_index,
         tx_hash,
         event_type,
         topics: rendered_topics,
@@ -524,6 +642,7 @@ fn parse_event(value: &Value) -> Result<EventRecord> {
             .as_str()
             .ok_or_else(|| ObservatoryError::decode("`xdr` must be a base64 string"))?;
         let mut record = parse_contract_event_xdr(encoded)?;
+        let position = parse_event_position(object)?;
         // Preserve fixture-only metadata supplied next to the raw event.
         if record.contract_id.is_none() {
             record.contract_id = object
@@ -532,7 +651,16 @@ fn parse_event(value: &Value) -> Result<EventRecord> {
                 .map(str::to_string);
         }
         if record.ledger.is_none() {
-            record.ledger = parse_ledger(object.get("ledger"))?;
+            record.ledger = position.ledger;
+        }
+        if record.transaction_index.is_none() {
+            record.transaction_index = position.transaction_index;
+        }
+        if record.operation_index.is_none() {
+            record.operation_index = position.operation_index;
+        }
+        if record.event_index.is_none() {
+            record.event_index = position.event_index;
         }
         if record.tx_hash.is_none() {
             record.tx_hash = object
@@ -567,13 +695,13 @@ fn parse_event(value: &Value) -> Result<EventRecord> {
         }
         Some(_) => return Err(ObservatoryError::decode("`data` must be a base64 string")),
     };
-
+    let position = parse_event_position(object)?;
     record_from_parts(
         object
             .get("contractId")
             .and_then(Value::as_str)
             .map(str::to_string),
-        parse_ledger(object.get("ledger"))?,
+        position,
         object
             .get("txHash")
             .and_then(Value::as_str)
@@ -1186,12 +1314,148 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].contract_id.as_deref(), Some("CAAA"));
         assert_eq!(events[0].ledger, Some(12));
+        assert_eq!(events[0].transaction_index, None);
+        assert_eq!(events[0].operation_index, None);
+        assert_eq!(events[0].event_index, None);
         assert_eq!(events[0].tx_hash.as_deref(), Some("deadbeef"));
         assert_eq!(events[0].topic_symbols, vec!["transfer", "from"]);
         assert_eq!(events[0].raw_topics[0], symbol_base64("transfer"));
         assert_eq!(events[0].raw_topics[1], symbol_base64("from"));
         assert!(events[0].data.contains("amount"));
         assert_eq!(events[0].raw_data, symbol_base64("amount"));
+    }
+
+    #[test]
+    fn parses_rpc_event_position_metadata() {
+        let result = json!({
+            "contractId": "CAAA",
+            "ledger": 12,
+            "transactionIndex": 3,
+            "operationIndex": 2,
+            "id": "0000000000000000012-0000000042",
+            "topic": [],
+            "value": symbol_base64("amount")
+        });
+        let event = parse_rpc_event(&result).unwrap();
+        assert_eq!(event.ledger, Some(12));
+        assert_eq!(event.transaction_index, Some(3));
+        assert_eq!(event.operation_index, Some(2));
+        assert_eq!(event.event_index, Some(42));
+    }
+
+    #[test]
+    fn sorts_events_by_complete_position() {
+        let result = json!({
+            "events": [
+                {
+                    "contractId": "CAAA",
+                    "ledger": 12,
+                    "transactionIndex": 1,
+                    "operationIndex": 0,
+                    "id": "0000000000000000012-0000000002",
+                    "topic": [],
+                    "value": symbol_base64("amount")
+                },
+                {
+                    "contractId": "CBBB",
+                    "ledger": 12,
+                    "transactionIndex": 0,
+                    "operationIndex": 0,
+                    "id": "0000000000000000012-0000000001",
+                    "topic": [],
+                    "value": symbol_base64("amount")
+                },
+                {
+                    "contractId": "CAAA",
+                    "ledger": 11,
+                    "transactionIndex": 9,
+                    "operationIndex": 9,
+                    "id": "0000000000000000011-0000000009",
+                    "topic": [],
+                    "value": symbol_base64("amount")
+                },
+                {
+                    "contractId": "CAAA",
+                    "ledger": 12,
+                    "transactionIndex": 1,
+                    "operationIndex": 0,
+                    "id": "0000000000000000012-0000000001",
+                    "topic": [],
+                    "value": symbol_base64("amount")
+                },
+                {
+                    "contractId": "CAAA",
+                    "ledger": 12,
+                    "transactionIndex": 1,
+                    "operationIndex": 1,
+                    "id": "0000000000000000012-0000000000",
+                    "topic": [],
+                    "value": symbol_base64("amount")
+                }
+            ]
+        });
+        let events = parse_rpc_events(&result).unwrap();
+        let ordered = sort_events(&events);
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|event| (
+                    event.ledger,
+                    event.transaction_index,
+                    event.operation_index,
+                    event.event_index,
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (Some(11), Some(9), Some(9), Some(9)),
+                (Some(12), Some(0), Some(0), Some(1)),
+                (Some(12), Some(1), Some(0), Some(1)),
+                (Some(12), Some(1), Some(0), Some(2)),
+                (Some(12), Some(1), Some(1), Some(0))
+            ]
+        );
+    }
+
+    #[test]
+    fn sorts_positionless_events_stably_and_keeps_duplicates() {
+        let events = parse_events(&json!([
+            { "contractId": "CBBB", "topics": [], "data": null },
+            { "contractId": "CAAA", "topics": [], "data": null },
+            { "contractId": "CBBB", "topics": [], "data": null }
+        ]))
+        .unwrap();
+        let ordered = sort_events(&events);
+        assert_eq!(ordered.len(), 3);
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|event| event.contract_id.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("CAAA"), Some("CBBB"), Some("CBBB")]
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_event_position_metadata() {
+        let invalid_index = json!({
+            "transactionIndex": -1,
+            "topic": [],
+            "value": "AAAAAA=="
+        });
+        assert!(parse_rpc_event(&invalid_index)
+            .unwrap_err()
+            .to_string()
+            .contains("transactionIndex"));
+
+        let invalid_id = json!({
+            "id": "bad-id",
+            "topic": [],
+            "value": "AAAAAA=="
+        });
+        assert!(parse_rpc_event(&invalid_id)
+            .unwrap_err()
+            .to_string()
+            .contains("event `id`"));
     }
 
     #[test]

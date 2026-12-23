@@ -104,8 +104,12 @@ impl ContractInterface {
     /// Build a canonical interface from a normalized specification.
     ///
     /// Symbol and entity names are validated against the 32-byte Soroban limit
-    /// during canonicalization.
+    /// during canonicalization. Duplicate names are rejected within the
+    /// function, user-defined type, and event namespaces; those namespaces may
+    /// otherwise share names.
     pub fn from_spec(spec: ContractSpec) -> Result<Self> {
+        observatory_spec::validate_unique_entity_names(&spec)
+            .map_err(|error| ObservatoryError::spec(error.to_string()))?;
         let mut interface = ContractInterface {
             schema_version: INTERFACE_SCHEMA_VERSION.to_string(),
             functions: spec.functions,
@@ -1557,6 +1561,22 @@ mod tests {
             inputs: Vec::new(),
             outputs: Vec::new(),
         }
+    }
+
+    #[test]
+    fn from_spec_rejects_duplicate_entity_names() {
+        let spec = ContractSpec {
+            functions: vec![model_function("duplicate"), model_function("duplicate")],
+            ..Default::default()
+        };
+        let error = ContractInterface::from_spec(spec).unwrap_err();
+        assert!(matches!(&error, ObservatoryError::Spec(_)));
+        assert!(
+            error
+                .to_string()
+                .contains("duplicate function name `duplicate`"),
+            "{error}"
+        );
     }
 
     #[test]

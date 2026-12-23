@@ -4,90 +4,256 @@
   "title": "compat report",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema_version", "kind", "tool", "version", "data"],
+  "required": [
+    "schema_version",
+    "kind",
+    "tool",
+    "version",
+    "data"
+  ],
   "properties": {
-    "schema_version": { "const": "1.1" },
-    "kind": { "const": "compat" },
-    "tool": { "const": "stellar-contract-platform" },
-    "version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+" },
+    "schema_version": {
+      "const": "1.1"
+    },
+    "kind": {
+      "const": "compat"
+    },
+    "tool": {
+      "const": "stellar-contract-platform"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+"
+    },
     "data": {
       "type": "object",
-      "additionalProperties": false,
-      "required": ["status", "policy", "reasons", "diff"],
-      "properties": {
-        "waivers": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["waiver", "matched"],
-            "properties": {
-              "matched": { "type": "boolean" },
-              "waiver": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["kind", "path", "reason", "expires"],
-                "properties": {
-                  "kind": { "type": "string" },
-                  "path": { "type": "string", "minLength": 1 },
-                  "reason": { "type": "string", "minLength": 1 },
-                  "expires": { "type": "string", "format": "date" }
-                }
-              }
-            }
-          }
-        },
-        "status": { "enum": ["compatible", "incompatible", "unknown"] },
-        "policy": {
+      "oneOf": [
+        {
           "type": "object",
           "additionalProperties": false,
-          "required": ["rules"],
+          "required": [
+            "status",
+            "policy",
+            "reasons",
+            "diff"
+          ],
           "properties": {
-            "rules": {
+            "waivers": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "waiver",
+                  "matched"
+                ],
+                "properties": {
+                  "matched": {
+                    "type": "boolean"
+                  },
+                  "waiver": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "kind",
+                      "path",
+                      "reason",
+                      "expires"
+                    ],
+                    "properties": {
+                      "kind": {
+                        "type": "string"
+                      },
+                      "path": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "reason": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "expires": {
+                        "type": "string",
+                        "format": "date"
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "status": {
+              "enum": [
+                "compatible",
+                "incompatible",
+                "unknown"
+              ]
+            },
+            "policy": {
               "type": "object",
               "additionalProperties": false,
               "required": [
-                "function_added",
-                "function_removed",
-                "function_changed",
-                "function_renamed",
-                "type_added",
-                "type_removed",
-                "type_renamed",
-                "type_changed",
-                "enum_case_added",
-                "enum_case_value_changed",
-                "event_added",
-                "event_removed",
-                "event_renamed",
-                "event_changed"
+                "rules"
               ],
               "properties": {
-                "function_added": { "enum": ["breaking", "note"] },
-                "function_removed": { "enum": ["breaking", "note"] },
-                "function_changed": { "enum": ["breaking", "note"] },
-                "function_renamed": { "enum": ["breaking", "note"] },
-                "type_added": { "enum": ["breaking", "note"] },
-                "type_removed": { "enum": ["breaking", "note"] },
-                "type_renamed": { "enum": ["breaking", "note"] },
-                "type_changed": { "enum": ["breaking", "note"] },
-                "enum_case_added": { "enum": ["breaking", "note"] },
-                "enum_case_value_changed": { "enum": ["breaking", "note"] },
-                "event_added": { "enum": ["breaking", "note"] },
-                "event_removed": { "enum": ["breaking", "note"] },
-                "event_renamed": { "enum": ["breaking", "note"] },
-                "event_changed": { "enum": ["breaking", "note"] }
+                "rules": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "function_added",
+                    "function_removed",
+                    "function_changed",
+                    "function_renamed",
+                    "type_added",
+                    "type_removed",
+                    "type_renamed",
+                    "type_changed",
+                    "enum_case_added",
+                    "enum_case_value_changed",
+                    "event_added",
+                    "event_removed",
+                    "event_renamed",
+                    "event_changed"
+                  ],
+                  "properties": {
+                    "function_added": {
+                      "enum": [
+                        "breaking",
+                        "note"
+                      ]
+                    },
+                    "function_removed": {
+                      "enum": [
+                        "breaking",
+                        "note"
+                      ]
+                    },
+                    "function_changed": {
+                      "enum": [
+                        "breaking",
+                        "note"
+                      ]
+                    },
+                    "function_renamed": {
+                      "enum": [
+                        "breaking",
+                        "note"
+                      ]
+                    },
+                    "type_added": {
+                      "enum": [
+                        "breaking",
+                        "note"
+                      ]
+                    },
+                    "type_removed": {
+                      "enum": [
+                        "breaking",
+                        "note"
+                      ]
+                    },
+                    "type_renamed": {
+                      "enum": [
+                        "breaking",
+                        "note"
+                      ]
+                    },
+                    "type_changed": {
+                      "enum": [
+                        "breaking",
+                        "note"
+                      ]
+                    },
+                    "enum_case_added": {
+                      "enum": [
+                        "breaking",
+                        "note"
+                      ]
+                    },
+                    "enum_case_value_changed": {
+                      "enum": [
+                        "breaking",
+                        "note"
+                      ]
+                    },
+                    "event_added": {
+                      "enum": [
+                        "breaking",
+                        "note"
+                      ]
+                    },
+                    "event_removed": {
+                      "enum": [
+                        "breaking",
+                        "note"
+                      ]
+                    },
+                    "event_renamed": {
+                      "enum": [
+                        "breaking",
+                        "note"
+                      ]
+                    },
+                    "event_changed": {
+                      "enum": [
+                        "breaking",
+                        "note"
+                      ]
+                    }
+                  }
+                }
               }
+            },
+            "policy_source": {
+              "type": "string",
+              "description": "Non-secret provenance of the resolved policy: `default`, a selected profile name, or a policy/config file path. Omitted when a library caller supplies the policy directly."
+            },
+            "reasons": {
+              "type": "array",
+              "items": {
+                "type": "object"
+              }
+            },
+            "diff": {
+              "type": "object"
             }
           }
         },
-        "policy_source": {
-          "type": "string",
-          "description": "Non-secret provenance of the resolved policy: `default`, a selected profile name, or a policy/config file path. Omitted when a library caller supplies the policy directly."
-        },
-        "reasons": { "type": "array", "items": { "type": "object" } },
-        "diff": { "type": "object" }
-      }
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "change_kind",
+            "breaking",
+            "policy_source"
+          ],
+          "properties": {
+            "change_kind": {
+              "enum": [
+                "enum_case_added",
+                "enum_case_value_changed",
+                "event_added",
+                "event_changed",
+                "event_removed",
+                "event_renamed",
+                "function_added",
+                "function_changed",
+                "function_removed",
+                "function_renamed",
+                "type_added",
+                "type_changed",
+                "type_removed",
+                "type_renamed"
+              ]
+            },
+            "breaking": {
+              "type": "boolean"
+            },
+            "policy_source": {
+              "type": "string"
+            }
+          }
+        }
+      ]
     }
   }
 }
