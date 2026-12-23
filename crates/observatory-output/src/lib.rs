@@ -332,6 +332,16 @@ mod tests {
                 }),
             ),
             (
+                "diff.stat",
+                serde_json::json!({
+                    "total": 0,
+                    "breaking": 0,
+                    "non_breaking": 0,
+                    "informational": 0,
+                    "by_kind": {},
+                }),
+            ),
+            (
                 "compat",
                 serde_json::json!({
                     "status": "compatible",

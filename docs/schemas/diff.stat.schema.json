@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Tech-Cred/stellar-contract-platform/blob/main/docs/schemas/diff.stat.schema.json",
+  "title": "diff stat report",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "kind", "tool", "version", "data"],
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "kind": { "const": "diff.stat" },
+    "tool": { "const": "stellar-contract-platform" },
+    "version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+" },
+    "data": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["total", "breaking", "non_breaking", "informational", "by_kind"],
+      "properties": {
+        "total": { "type": "integer", "minimum": 0 },
+        "breaking": { "type": "integer", "minimum": 0 },
+        "non_breaking": { "type": "integer", "minimum": 0 },
+        "informational": { "type": "integer", "minimum": 0 },
+        "acknowledged": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Changes excluded by --allowlist; omitted when zero."
+        },
+        "by_kind": {
+          "type": "object",
+          "description": "Counts per change kind. Absent kinds are zero; keys follow the ChangeKind declaration order.",
+          "additionalProperties": false,
+          "properties": {
+            "function_added": { "type": "integer", "minimum": 1 },
+            "function_removed": { "type": "integer", "minimum": 1 },
+            "function_changed": { "type": "integer", "minimum": 1 },
+            "function_renamed": { "type": "integer", "minimum": 1 },
+            "type_added": { "type": "integer", "minimum": 1 },
+            "type_removed": { "type": "integer", "minimum": 1 },
+            "type_changed": { "type": "integer", "minimum": 1 },
+            "type_renamed": { "type": "integer", "minimum": 1 },
+            "enum_case_added": { "type": "integer", "minimum": 1 },
+            "event_added": { "type": "integer", "minimum": 1 },
+            "event_removed": { "type": "integer", "minimum": 1 },
+            "event_changed": { "type": "integer", "minimum": 1 },
+            "event_renamed": { "type": "integer", "minimum": 1 }
+          }
+        }
+      }
+    }
+  }
+}

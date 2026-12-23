@@ -157,7 +157,7 @@ Mismatches produce a warning in text and JSON output but exit successfully
 configuration errors remain failures (exit `2`). Use `--rpc-fixture` to run
 offline; live requests require a build with `--features live`.
 
-### `diff <OLD> <NEW> [--allowlist <FILE>] [--markdown] [--breaking-only]`
+### `diff <OLD> <NEW> [--allowlist <FILE>] [--markdown] [--breaking-only] [--stat]`
 
 Diff two contract interfaces. `--allowlist` takes a versioned allowlist file
 (`.json`, `.yml`/`.yaml`, or `.toml`) of acknowledged changes matched by
@@ -171,6 +171,13 @@ only; the summary header still reports the full diff counts. With `--json`
 (or `--format json`), the report is always JSON (taking precedence over
 `--markdown`) and retains the full `summary` counts while `changes` is filtered
 to breaking entries.
+
+`--stat` prints a compact overview of counts grouped by severity (`breaking`,
+`non_breaking`, `informational`, `total`) and change kind instead of the full
+change list, in deterministic kind order. With `--json` the report kind is
+`diff.stat` and the data contains the same grouped counts (`summary` shape);
+exit codes match a normal diff. Combining `--stat` with `--markdown` in human
+mode is rejected as a usage error (exit `2`).
 
 ### `compat <OLD> <NEW> [--policy strict|lenient|additive] [--policy-file <FILE>]`
 

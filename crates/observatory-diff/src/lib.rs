@@ -503,6 +503,17 @@ impl InterfaceDiff {
             acknowledged_changes: self.acknowledged_changes.clone(),
         }
     }
+
+    /// Compact grouped counts by severity and change kind for `diff --stat`.
+    ///
+    /// Counts are recomputed from this diff's unacknowledged [`Self::changes`]
+    /// so they always match the entries present; acknowledged changes remain
+    /// counted in [`DiffSummary::acknowledged`]. Per-kind counts omit absent
+    /// kinds and follow the stable [`ChangeKind`] declaration order.
+    #[must_use]
+    pub fn stat(&self) -> DiffSummary {
+        summarize(&self.changes, self.summary.acknowledged)
+    }
 }
 
 fn summarize(changes: &[Change], acknowledged: usize) -> DiffSummary {
@@ -2561,5 +2572,37 @@ mod tests {
             spec_function("beta", &[("x", ScSpecTypeDef::U32)], None),
             spec_function("alpha", &[], None),
         ]
+    }
+
+    #[test]
+    fn stat_groups_counts_by_severity_and_kind_in_stable_order() {
+        let old = interface(vec![
+            spec_function("keep", &[], None),
+            spec_function("gone", &[], None),
+            spec_struct("Record", &[("value", ScSpecTypeDef::U32)]),
+        ]);
+        let new = interface(vec![
+            spec_function("keep", &[], None),
+            spec_function("fresh", &[], None),
+            spec_struct("Record", &[("value", ScSpecTypeDef::U64)]),
+        ]);
+        let result = diff(&old, &new);
+        let stat = result.stat();
+        assert_eq!(stat, result.summary);
+        assert_eq!(stat.total, 3);
+        assert_eq!(stat.breaking, 2);
+        assert_eq!(stat.non_breaking, 1);
+        assert_eq!(stat.informational, 0);
+        let keys: Vec<_> = stat.by_kind.keys().copied().collect();
+        let mut expected = keys.clone();
+        expected.sort();
+        assert_eq!(keys, expected);
+        assert_eq!(stat.by_kind[&ChangeKind::FunctionAdded], 1);
+        assert_eq!(stat.by_kind[&ChangeKind::FunctionRemoved], 1);
+        assert_eq!(stat.by_kind[&ChangeKind::TypeChanged], 1);
+
+        let empty = diff(&old, &old);
+        assert_eq!(empty.stat().total, 0);
+        assert!(empty.stat().by_kind.is_empty());
     }
 }
