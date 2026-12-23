@@ -214,6 +214,9 @@ enum Command {
         #[arg(long)]
         network: Option<String>,
     },
+    /// Query the latest ledger through the configured RPC endpoint.
+    #[command(subcommand)]
+    Rpc(RpcCommand),
     /// Diff two contract interfaces.
     Diff {
         /// Baseline contract WASM or canonical interface JSON, or `-` to read from stdin.
@@ -440,6 +443,22 @@ enum DeploymentCommand {
     Manifest {
         /// Path to the deployment comparison manifest.
         manifest: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RpcCommand {
+    /// Print the latest ledger sequence and available metadata.
+    LatestLedger {
+        /// Offline mock JSON-RPC response fixture.
+        #[arg(long, value_name = "PATH")]
+        rpc_fixture: Option<PathBuf>,
+        /// RPC endpoint URL for live transport.
+        #[arg(long, value_name = "URL")]
+        rpc_url: Option<String>,
+        /// Network label used to select the default RPC URL.
+        #[arg(long)]
+        network: Option<String>,
     },
 }
 
@@ -716,6 +735,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::Spec { .. } => "spec",
         Command::Interface { .. } => "interface",
         Command::Events { .. } => "events",
+        Command::Rpc(_) => "rpc",
         Command::Diff { .. } => "diff",
         Command::Compat { .. } => "compat",
         Command::Matrix { .. } => "matrix",
@@ -1240,6 +1260,33 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             });
             emit(format, cli.compact, "events", &payload, || {
                 print_events(&payload)
+            })?;
+            Ok(ObservatoryExit::Success)
+        }
+        Command::Rpc(RpcCommand::LatestLedger {
+            rpc_fixture,
+            rpc_url,
+            network,
+        }) => {
+            let network = resolve_network(&project, network);
+            let client = rpc_client(
+                &project,
+                cli.profile.as_deref(),
+                rpc_fixture.as_deref(),
+                rpc_url.as_deref(),
+                &network,
+            )?;
+            let latest = client.get_latest_ledger()?;
+            let payload = serde_json::to_value(&latest)
+                .map_err(|error| ObservatoryError::internal(error.to_string()))?;
+            emit(format, cli.compact, "rpc.latest-ledger", &payload, || {
+                println!("ledger: {}", latest.sequence);
+                if let Some(id) = &latest.id {
+                    println!("id: {id}");
+                }
+                if let Some(protocol) = latest.protocol_version {
+                    println!("protocol_version: {protocol}");
+                }
             })?;
             Ok(ObservatoryExit::Success)
         }
