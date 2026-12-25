@@ -107,12 +107,37 @@ rendered for functions and types, and for the type and per-field/case members
 printed by `--type`. Documentation is omitted when empty; nothing is invented.
 The `--json` output is unchanged.
 
-### `events [<FILE>] [--rpc-fixture <FILE>] [--rpc-url <URL>] [--network <NET>] [--contract <ID>] [--topic <TEXT>] [--type <TYPE>] [--from-ledger <LEDGER>] [--to-ledger <LEDGER>] [--limit <N>]`
+### `rpc network [--rpc-fixture <FILE>] [--rpc-url <URL>] [--network <NET>]`
+
+Displays the network metadata returned by the configured RPC endpoint. The
+command uses `--rpc-fixture` for deterministic offline runs; live builds use
+`--rpc-url`, the selected profile endpoint, or the network default in that
+order. The JSON report includes the resolved network label and passphrase
+metadata, making it possible to verify that an endpoint matches the intended
+network before issuing other RPC commands.
+
+### `events [<FILE>] [--rpc-fixture <FILE>] [--rpc-url <URL>] [--network <NET>] [--contract <ID>] [--topic <TEXT>] [--type <TYPE>] [--exclude-diagnostic] [--from-ledger <LEDGER>] [--to-ledger <LEDGER>] [--limit <N>] [--summary]`
 
 Decodes an event fixture and filters it. `--from-ledger` and `--to-ledger` are
 inclusive ledger-sequence bounds; events without a ledger are excluded when
 either bound is set. The range is validated (`from <= to`); an inverted range
 is an invalid-input error (exit code `2`). `--limit` is applied last.
+
+The event command also supports the following behaviors:
+
+* `--network` selects the named network profile for live RPC requests. An
+  explicit `--rpc-url` takes precedence over the profile endpoint.
+* `--exclude-diagnostic` removes diagnostic events without affecting ordinary
+  system or contract events. Without this flag, diagnostics are retained and
+  can be selected with `--type diagnostic`, including diagnostics without a
+  contract id.
+* `--summary` emits counts grouped by contract and event type while preserving
+  the filtered records in JSON output when records are requested.
+* `--format csv` emits a stable header and one row per filtered event; values
+  containing commas, quotes, or newlines are escaped according to CSV rules.
+
+These options are applied after fixture/RPC normalization and before output
+formatting, so text, JSON, and CSV reports describe the same filtered set.
 
 `--rpc-fixture` reads a mock `getEvents` JSON-RPC fixture and paginates it
 offline: provide a `{ "__sequence": [page1, page2, ...] }` fixture where each
