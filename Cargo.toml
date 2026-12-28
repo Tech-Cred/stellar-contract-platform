@@ -44,7 +44,7 @@ sha2 = "0.11"
 hex = "0.4"
 wasmparser = "0.259"
 stellar-xdr = { version = "28.0.0", features = ["serde", "base64", "alloc"] }
-stellar-strkey = "0.0.18"
+stellar-strkey = "1.0.1"
 base64 = "0.23"
 getrandom = "0.2"
 serde_yaml_ng = "0.10"
