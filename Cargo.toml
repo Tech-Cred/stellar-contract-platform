@@ -46,7 +46,7 @@ wasmparser = "0.259"
 stellar-xdr = { version = "28.0.0", features = ["serde", "base64", "alloc"] }
 stellar-strkey = "0.0.18"
 base64 = "0.23"
-getrandom = "0.2"
+getrandom = "0.4"
 serde_yaml_ng = "0.10"
 toml = "1.2"
 ureq = { version = "3.4", default-features = false, features = ["rustls"] }
