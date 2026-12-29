@@ -132,6 +132,15 @@ format remains `observatory`, so existing `--sbom` output is unchanged.
 - No wall-clock timestamp is emitted, so repeated runs over the same inputs
   produce identical output.
 
+
+## Deterministic SBOM timestamps
+
+scripts/release-sbom.py emits no metadata.timestamp by default, so identical
+inputs produce byte-identical SBOMs. When SOURCE_DATE_EPOCH is set to a
+non-negative integer (Unix seconds), the script emits metadata.timestamp as an
+RFC 3339 UTC value (YYYY-MM-DDTHH:MM:SSZ). Invalid values fail with a
+validation error (no silent fallback to wall-clock time). --timestamp <RFC3339Z>
+can be provided explicitly for controlled builds/tests and takes precedence.
 ## Concepts kept separate
 
 | Concept | Covered by |

@@ -2,8 +2,9 @@
 """Generate a CycloneDX 1.5 SBOM for a release archive from Cargo.lock.
 
 Only the Python standard library is used, and the whole lockfile is read with a
-fixed size bound. The output has no timestamp, so identical inputs produce
-byte-identical JSON.
+fixed size bound. The output has no timestamp by default, so identical inputs
+produce byte-identical JSON. When SOURCE_DATE_EPOCH is set (or --timestamp is
+passed), a deterministic RFC 3339 UTC timestamp is emitted.
 
 Usage:
     python3 scripts/release-sbom.py \
@@ -16,8 +17,10 @@ Run ``--self-test`` for the built-in checks.
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import hashlib
 import json
+import os
 import re
 import sys
 import tempfile
@@ -32,6 +35,33 @@ TARGETS = (
     ("aarch64-apple-darwin", "tar.gz"),
     ("x86_64-pc-windows-msvc", "zip"),
 )
+
+
+def parse_source_date_epoch(raw: str | None) -> str | None:
+    """Return RFC 3339 UTC timestamp from SOURCE_DATE_EPOCH, or None when unset."""
+    if raw is None or raw == "":
+        return None
+    if not raw.isdigit():
+        raise ValueError(
+            "invalid SOURCE_DATE_EPOCH: expected non-negative integer seconds"
+        )
+    try:
+        seconds = int(raw, 10)
+    except ValueError as error:
+        raise ValueError(
+            "invalid SOURCE_DATE_EPOCH: expected non-negative integer seconds"
+        ) from error
+    if seconds < 0:
+        raise ValueError(
+            "invalid SOURCE_DATE_EPOCH: expected non-negative integer seconds"
+        )
+    try:
+        stamp = dt.datetime.fromtimestamp(seconds, tz=dt.timezone.utc)
+    except (OverflowError, OSError, ValueError) as error:
+        raise ValueError(
+            "invalid SOURCE_DATE_EPOCH: value is out of supported range"
+        ) from error
+    return stamp.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def parse_cargo_lock(text: str) -> list[tuple[str, str]]:
@@ -95,20 +125,25 @@ def build_sbom(
     version: str | None = None,
     archive: Path | None = None,
     target: str | None = None,
+    timestamp: str | None = None,
 ) -> dict:
+    metadata: dict = {
+        "tools": [
+            {
+                "vendor": "Tech-Cred",
+                "name": "release-sbom.py",
+                "version": "1",
+            }
+        ]
+    }
+    if timestamp is not None:
+        metadata["timestamp"] = timestamp
+
     bom: dict = {
         "bomFormat": "CycloneDX",
         "specVersion": "1.5",
         "version": 1,
-        "metadata": {
-            "tools": [
-                {
-                    "vendor": "Tech-Cred",
-                    "name": "release-sbom.py",
-                    "version": "1",
-                }
-            ]
-        },
+        "metadata": metadata,
         "components": [
             {
                 "type": "library",
@@ -143,8 +178,6 @@ def build_sbom(
 
 def render_sbom(bom: dict) -> str:
     return json.dumps(bom, indent=2, ensure_ascii=True) + "\n"
-
-
 def _section_version(text: str, section: str, pattern: str, label: str) -> str:
     in_section = False
     for raw in text.splitlines():
@@ -276,6 +309,7 @@ version = "0.9.0"
     bom = build_sbom(packages)
     assert bom["bomFormat"] == "CycloneDX"
     assert bom["specVersion"] == "1.5"
+    assert "timestamp" not in bom["metadata"]
     assert [component["name"] for component in bom["components"]] == [
         "alpha",
         "alpha",
@@ -283,6 +317,23 @@ version = "0.9.0"
     ]
     assert bom["components"][0]["purl"] == "pkg:cargo/alpha@0.9.0"
     assert render_sbom(bom) == render_sbom(build_sbom(parse_cargo_lock(lock)))
+
+    # Deterministic timestamp from SOURCE_DATE_EPOCH.
+    assert parse_source_date_epoch("0") == "1970-01-01T00:00:00Z"
+    assert parse_source_date_epoch("1700000000") == "2023-11-14T22:13:20Z"
+    ts_bom_a = build_sbom(packages, timestamp=parse_source_date_epoch("1700000000"))
+    ts_bom_b = build_sbom(packages, timestamp=parse_source_date_epoch("1700000000"))
+    assert render_sbom(ts_bom_a) == render_sbom(ts_bom_b)
+    assert ts_bom_a["metadata"]["timestamp"] == "2023-11-14T22:13:20Z"
+
+    for bad in ("-1", "1.2", "nope", "1e3", " 1 "):
+        try:
+            parse_source_date_epoch(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"invalid SOURCE_DATE_EPOCH accepted: {bad!r}")
+
     try:
         parse_cargo_lock("[[package]]\nname = \"broken\"\n")
     except ValueError:
@@ -381,48 +432,65 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--name")
     parser.add_argument("--version")
     parser.add_argument("--target")
-    parser.add_argument("--verify-dist", type=Path, metavar="DIR")
-    parser.add_argument("--tag", help="release tag, e.g. v1.2.3 (with --verify-dist)")
-    parser.add_argument("--check-version", metavar="TAG")
+    parser.add_argument(
+        "--timestamp",
+        help="Explicit RFC3339 UTC timestamp (overrides SOURCE_DATE_EPOCH).",
+    )
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--check-versions", metavar="TAG")
+    parser.add_argument("--verify-dist", type=Path, metavar="DIR")
+    parser.add_argument("--tag")
     args = parser.parse_args(argv)
 
     if args.self_test:
         self_test()
         return 0
-    if args.check_version is not None:
-        versions = check_versions(args.check_version, Path("."))
-        print(
-            f"tag {args.check_version} matches "
-            + ", ".join(f"{label}={value}" for label, value in versions.items())
-        )
+
+    if args.check_versions:
+        check_versions(args.check_versions, Path.cwd())
+        print("ok")
         return 0
+
     if args.verify_dist is not None:
         if not args.tag:
-            parser.error("--tag is required with --verify-dist")
+            parser.error("--verify-dist requires --tag")
         verify_dist(args.verify_dist, args.tag)
-        print(f"verified {len(TARGETS)} release archives and SBOMs for {args.tag}")
+        print("ok")
         return 0
+
     if args.output is None:
         parser.error("--output is required")
 
-    lock_bytes = args.lock.read_bytes()
-    if len(lock_bytes) > MAX_LOCK_BYTES:
-        raise SystemExit(f"error: {args.lock} exceeds {MAX_LOCK_BYTES} bytes")
-    packages = parse_cargo_lock(lock_bytes.decode("utf-8"))
-    bom = build_sbom(
-        packages,
-        name=args.name,
-        version=args.version,
-        archive=args.archive,
-        target=args.target,
-    )
-    args.output.write_text(render_sbom(bom), encoding="utf-8")
+    try:
+        timestamp = args.timestamp
+        if timestamp is None:
+            timestamp = parse_source_date_epoch(os.environ.get("SOURCE_DATE_EPOCH"))
+        elif not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", timestamp):
+            raise ValueError("invalid --timestamp: expected RFC 3339 UTC like 1970-01-01T00:00:00Z")
+
+        lock_bytes = args.lock.read_bytes()
+        if len(lock_bytes) > MAX_LOCK_BYTES:
+            raise ValueError(
+                f"Cargo.lock is {len(lock_bytes)} bytes (limit {MAX_LOCK_BYTES})"
+            )
+        packages = parse_cargo_lock(lock_bytes.decode("utf-8"))
+        bom = build_sbom(
+            packages,
+            name=args.name,
+            version=args.version,
+            archive=args.archive,
+            target=args.target,
+            timestamp=timestamp,
+        )
+        output = args.output
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(render_sbom(bom), encoding="utf-8")
+    except (OSError, ValueError, json.JSONDecodeError) as error:
+        print(f"release-sbom: {error}", file=sys.stderr)
+        return 1
+
     return 0
 
 
 if __name__ == "__main__":
-    try:
-        raise SystemExit(main(sys.argv[1:]))
-    except (OSError, ValueError) as error:
-        raise SystemExit(f"error: {error}")
+    sys.exit(main(sys.argv[1:]))
